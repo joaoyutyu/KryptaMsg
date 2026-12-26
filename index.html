@@ -3,9 +3,9 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#111b21">
-    <meta name="description" content="Mensagens de texto privadas e em tempo real.">
-    <title>ZapTexto</title>
+    <meta name="theme-color" content="#09070F">
+    <meta name="description" content="KryptaMsg — mensagens de texto com criptografia ponta a ponta.">
+    <title>KryptaMsg</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="app.js" defer></script>
@@ -13,10 +13,8 @@
   <body>
     <main id="auth-screen" class="auth-screen">
       <section class="auth-card" aria-labelledby="app-title">
-        <div class="brand-mark" aria-hidden="true">Z</div>
-        <p class="eyebrow">MENSAGENS PRIVADAS</p>
-        <h1 id="app-title">ZapTexto</h1>
-        <p class="muted auth-intro">Converse com quem importa, só por texto.</p>
+        <img class="auth-brand-logo" src="kryptamsg-logo.png" alt="KryptaMsg — criptografia ponta a ponta">
+        <h1 id="app-title" class="sr-only">KryptaMsg</h1>
 
         <div class="auth-tabs" role="tablist" aria-label="Acesso à conta">
           <button id="login-tab" class="auth-tab is-active" type="button" role="tab" aria-selected="true">Entrar</button>
@@ -48,23 +46,31 @@
         <aside id="sidebar" class="sidebar">
           <header class="sidebar-header">
             <div class="brand-lockup">
-              <div class="brand-mark brand-mark-small" aria-hidden="true">Z</div>
-              <span>ZapTexto</span>
+              <div class="brand-mark brand-mark-small" aria-hidden="true">
+                <img src="kryptamsg-logo.png" alt="">
+              </div>
+              <span>KryptaMsg</span>
             </div>
             <button id="profile-open" class="icon-button profile-button" type="button" aria-label="Abrir perfil">
-              <span id="profile-initial" class="avatar avatar-small">?</span>
+              <span class="avatar-presence">
+                <span id="profile-initial" class="avatar avatar-small">?</span>
+                <span id="profile-header-presence-dot" class="presence-dot" aria-hidden="true"></span>
+              </span>
             </button>
           </header>
 
           <form id="search-form" class="search-form">
             <label class="search-box">
-              <span class="sr-only">Buscar contato pelo telefone</span>
+              <span class="sr-only">Buscar contato pelo ID público</span>
               <span class="search-icon" aria-hidden="true"></span>
-              <input id="contact-phone" type="tel" inputmode="tel" placeholder="Número de telefone" autocomplete="off">
+              <input id="contact-phone" type="text" placeholder="ID público · KM-ABC234" autocomplete="off" autocapitalize="characters" spellcheck="false">
             </label>
-            <button class="button button-primary search-button" type="submit">Buscar</button>
+            <button class="button button-primary search-button" type="submit" aria-label="Nova conversa">
+              <span class="search-action-icon" aria-hidden="true">+</span>
+              <span class="sr-only">Nova conversa</span>
+            </button>
           </form>
-          <p class="sidebar-hint">Encontre pessoas pelo número de telefone</p>
+          <p class="sidebar-hint">Busque pelo ID público KryptaMsg</p>
 
           <div class="section-heading">
             <h2>Conversas</h2>
@@ -77,13 +83,15 @@
         <section id="chat-panel" class="chat-panel" aria-label="Conversa">
           <div id="empty-chat" class="empty-chat">
             <div class="empty-chat-art" aria-hidden="true">
-              <span class="empty-bubble empty-bubble-one"></span>
-              <span class="empty-bubble empty-bubble-two"></span>
-              <span class="empty-bubble empty-bubble-three"></span>
+              <svg viewBox="0 0 64 64" focusable="false">
+                <path d="M32 5 53 12v16c0 13-8.7 23.1-21 30C19.7 51.1 11 41 11 28V12l21-7Z"></path>
+                <path d="M27 31a5 5 0 1 1 9.7 1.8V40h-9.4v-7.2"></path>
+                <path d="M24 27h16"></path>
+              </svg>
             </div>
-            <h1>Suas conversas, em um só lugar</h1>
-            <p>Busque alguém pelo telefone para começar uma conversa.</p>
-            <span class="text-only-note">Mensagens de texto · até 1000 caracteres</span>
+            <h1>Privacidade em cada mensagem.</h1>
+            <p>Busque um contato pelo ID público e comece uma conversa criptografada.</p>
+            <span class="text-only-note">Somente texto · até 1000 caracteres</span>
           </div>
 
           <div id="active-chat" class="active-chat is-hidden">
@@ -91,13 +99,36 @@
               <button id="chat-back" class="icon-button back-button" type="button" aria-label="Voltar para conversas">
                 <span class="back-arrow" aria-hidden="true"></span>
               </button>
-              <span id="chat-avatar" class="avatar">?</span>
+              <span class="avatar-presence">
+                <span id="chat-avatar" class="avatar">?</span>
+                <span id="chat-avatar-presence-dot" class="presence-dot" aria-hidden="true"></span>
+              </span>
               <div class="chat-contact">
-                <h1 id="chat-contact-name">Contato</h1>
-                <p id="chat-contact-phone"></p>
-                <p class="fingerprint-label">Código de segurança · compare com o contato</p>
-                <p id="chat-key-fingerprint" class="key-fingerprint">Aguardando chave</p>
+                <div class="chat-contact-heading">
+                  <h1 id="chat-contact-name">Contato</h1>
+                  <span id="chat-presence" class="presence-status">
+                    <span class="presence-dot" aria-hidden="true"></span>
+                    <span class="presence-label">Offline</span>
+                  </span>
+                </div>
+                <p id="chat-contact-phone" class="public-id-badge"></p>
+                <span class="message-retention-note">Mensagens expiram em 7 dias</span>
               </div>
+              <details class="security-details">
+                <summary class="security-badge">
+                  <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+                    <rect x="4" y="8.5" width="12" height="9" rx="2"></rect>
+                    <path d="M6.5 8.5V6a3.5 3.5 0 0 1 7 0v2.5"></path>
+                    <circle cx="10" cy="12.8" r="1"></circle>
+                  </svg>
+                  <span>E2EE</span>
+                </summary>
+                <div class="security-popover">
+                  <p class="security-popover-title">Criptografia ponta a ponta</p>
+                  <p class="fingerprint-label">Código de segurança · compare com o contato por outro canal</p>
+                  <p id="chat-key-fingerprint" class="key-fingerprint">Aguardando chave</p>
+                </div>
+              </details>
               <span id="realtime-indicator" class="connection-indicator" aria-label="Conectando"></span>
             </header>
             <div id="message-list" class="message-list" aria-live="polite" aria-relevant="additions"></div>
@@ -109,7 +140,10 @@
               <div class="composer-footer">
                 <span id="character-count" class="character-count">0 / 1000</span>
                 <button id="message-submit" class="send-button" type="submit" aria-label="Enviar mensagem">
-                  <span class="send-icon" aria-hidden="true"></span>
+                  <svg class="send-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M21 3 14.2 21l-3.8-7.4L3 10l18-7Z"></path>
+                    <path d="m10.4 13.6 4.1-4.1"></path>
+                  </svg>
                 </button>
               </div>
             </form>
@@ -128,26 +162,34 @@
           <button id="profile-close" class="icon-button close-button" type="button" aria-label="Fechar perfil">×</button>
         </header>
         <div class="profile-identity">
-          <span id="profile-modal-initial" class="avatar avatar-large">?</span>
-          <div>
+          <span class="avatar-presence avatar-presence-large">
+            <span id="profile-modal-initial" class="avatar avatar-large">?</span>
+            <span id="profile-modal-presence-dot" class="presence-dot" aria-hidden="true"></span>
+          </span>
+          <div class="profile-user-details">
             <p id="profile-display-name" class="profile-display-name"></p>
-            <p id="profile-display-phone" class="muted"></p>
+            <span id="profile-presence" class="presence-status">
+              <span class="presence-dot" aria-hidden="true"></span>
+              <span class="presence-label">Offline</span>
+            </span>
+            <div class="profile-id-row">
+              <p id="profile-display-phone" class="public-id-badge"></p>
+              <button id="profile-copy-id" class="copy-id-button" type="button">Copiar ID</button>
+            </div>
+            <p class="profile-privacy-note">Telefone oculto por privacidade</p>
           </div>
         </div>
-        <form id="profile-form" class="form-stack">
+        <form id="profile-form" class="form-stack profile-form">
           <label class="field">
             <span>Nome</span>
             <input id="profile-name" type="text" maxlength="60" required autocomplete="name">
           </label>
-          <label class="field">
-            <span>Telefone</span>
-            <input id="profile-phone" type="tel" disabled>
-          </label>
+          <input id="profile-phone" type="hidden" autocomplete="off">
           <button class="button button-primary button-wide" type="submit">Salvar nome</button>
         </form>
         <p id="profile-notice" class="notice" role="status" aria-live="polite"></p>
         <section class="key-backup-section" aria-labelledby="key-backup-title">
-          <h3 id="key-backup-title">Criptografia ponta a ponta</h3>
+          <h3 id="key-backup-title">Segurança e Chaves</h3>
           <p class="muted key-backup-help">Compare o código com seu contato por outro canal. Guarde o backup em local seguro: ele permite ler suas mensagens.</p>
           <p class="fingerprint-label">Seu código de segurança</p>
           <p id="profile-key-fingerprint" class="key-fingerprint">Chave ainda não disponível</p>

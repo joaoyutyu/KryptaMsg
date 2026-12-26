@@ -2,12 +2,68 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   name text not null check (char_length(btrim(name)) between 1 and 60),
   phone text not null unique check (phone ~ '^55[0-9]{10,11}$'),
+  public_id text,
   public_key text,
   created_at timestamptz not null default now()
 );
 
 alter table public.profiles
+  add column if not exists public_id text;
+
+alter table public.profiles
   add column if not exists public_key text;
+
+create or replace function public.assign_profile_public_id()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  alphabet constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  candidate text;
+  character_index integer;
+begin
+  if new.public_id is null or btrim(new.public_id) = '' then
+    loop
+      candidate := 'KM-';
+      for character_index in 1..6 loop
+        candidate := candidate
+          || substr(alphabet, floor(random() * length(alphabet))::integer + 1, 1);
+      end loop;
+      exit when not exists (
+        select 1
+        from public.profiles p
+        where p.public_id = candidate
+      );
+    end loop;
+    new.public_id := candidate;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists assign_profile_public_id on public.profiles;
+create trigger assign_profile_public_id
+  before insert or update of public_id on public.profiles
+  for each row execute function public.assign_profile_public_id();
+
+update public.profiles
+set public_id = null
+where public_id is null or btrim(public_id) = '';
+
+alter table public.profiles
+  drop constraint if exists profiles_public_id_key;
+alter table public.profiles
+  add constraint profiles_public_id_key unique (public_id);
+alter table public.profiles
+  alter column public_id set not null;
+
+alter table public.profiles
+  drop constraint if exists profiles_public_id_format_check;
+alter table public.profiles
+  add constraint profiles_public_id_format_check
+  check (public_id ~ '^KM-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$');
 
 alter table public.profiles
   drop constraint if exists profiles_public_key_size_check;
@@ -54,6 +110,43 @@ alter table public.messages
 create index if not exists messages_conversation_created_at_idx
   on public.messages (conversation_id, created_at);
 
+create index if not exists messages_created_at_idx
+  on public.messages (created_at);
+
+create or replace function public.delete_expired_messages()
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  delete from public.messages
+  where created_at < now() - interval '7 days';
+end;
+$$;
+
+revoke all on function public.delete_expired_messages() from public, anon, authenticated;
+
+create or replace function public.cleanup_expired_messages_after_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  perform public.delete_expired_messages();
+  return null;
+end;
+$$;
+
+revoke all on function public.cleanup_expired_messages_after_insert() from public, anon, authenticated;
+
+drop trigger if exists messages_cleanup_expired_after_insert on public.messages;
+create trigger messages_cleanup_expired_after_insert
+  after insert on public.messages
+  for each statement
+  execute function public.cleanup_expired_messages_after_insert();
+
 create or replace function public.create_profile_for_new_user()
 returns trigger
 language plpgsql
@@ -94,7 +187,8 @@ grant usage on schema public to authenticated;
 grant select on public.profiles to authenticated;
 grant update (name, public_key) on public.profiles to authenticated;
 grant select, insert on public.conversations to authenticated;
-grant select, insert on public.messages to authenticated;
+grant select on public.messages to authenticated;
+grant insert (conversation_id, sender_id, body, iv) on public.messages to authenticated;
 
 drop policy if exists "Users can view their own profile" on public.profiles;
 create policy "Users can view their own profile"
@@ -130,7 +224,8 @@ drop policy if exists "Participants can view conversation messages" on public.me
 create policy "Participants can view conversation messages"
   on public.messages for select to authenticated
   using (
-    exists (
+    messages.created_at >= now() - interval '7 days'
+    and exists (
       select 1
       from public.conversations c
       where c.id = messages.conversation_id
@@ -160,24 +255,27 @@ create policy "Participants can send text messages"
   );
 
 drop function if exists public.find_profile_by_phone(text);
-create function public.find_profile_by_phone(phone_input text)
-returns table (id uuid, name text, phone text, public_key text)
+drop function if exists public.find_profile_by_public_id(text);
+create function public.find_profile_by_public_id(public_id_input text)
+returns table (id uuid, name text, public_id text, public_key text)
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  normalized_public_id text := upper(btrim(coalesce(public_id_input, '')));
 begin
   if auth.uid() is null then
     raise exception 'Autenticação necessária.';
   end if;
-  if phone_input !~ '^55[0-9]{10,11}$' then
-    raise exception 'Telefone brasileiro inválido.';
+  if normalized_public_id !~ '^KM-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$' then
+    raise exception 'ID público KryptaMsg inválido.';
   end if;
 
   return query
-    select p.id, p.name, p.phone, p.public_key
+    select p.id, p.name, p.public_id, p.public_key
     from public.profiles p
-    where p.phone = phone_input
+    where p.public_id = normalized_public_id
       and p.id <> (select auth.uid())
     limit 1;
 end;
@@ -185,7 +283,7 @@ $$;
 
 drop function if exists public.get_conversation_contact(uuid);
 create function public.get_conversation_contact(conversation_uuid uuid)
-returns table (id uuid, name text, phone text, public_key text)
+returns table (id uuid, name text, public_id text, public_key text)
 language plpgsql
 security definer
 set search_path = ''
@@ -196,7 +294,7 @@ begin
   end if;
 
   return query
-    select p.id, p.name, p.phone, p.public_key
+    select p.id, p.name, p.public_id, p.public_key
     from public.conversations c
     join public.profiles p
       on p.id = case
@@ -211,9 +309,10 @@ begin
 end;
 $$;
 
-revoke all on function public.find_profile_by_phone(text) from public, anon;
+revoke all on function public.assign_profile_public_id() from public, anon, authenticated;
+revoke all on function public.find_profile_by_public_id(text) from public, anon;
 revoke all on function public.get_conversation_contact(uuid) from public, anon;
-grant execute on function public.find_profile_by_phone(text) to authenticated;
+grant execute on function public.find_profile_by_public_id(text) to authenticated;
 grant execute on function public.get_conversation_contact(uuid) to authenticated;
 
 do $$
@@ -229,5 +328,40 @@ begin
   then
     execute 'alter publication supabase_realtime add table public.messages';
   end if;
+end;
+$$;
+
+do $$
+declare
+  existing_job_id bigint;
+begin
+  if exists (
+    select 1
+    from pg_catalog.pg_extension
+    where extname = 'pg_cron'
+  ) then
+    select jobid
+      into existing_job_id
+    from cron.job
+    where jobname = 'kryptamsg-delete-expired-messages'
+      and username = current_user
+    order by jobid
+    limit 1;
+
+    if existing_job_id is not null then
+      perform cron.unschedule(existing_job_id);
+    end if;
+
+    perform cron.schedule(
+      'kryptamsg-delete-expired-messages',
+      '0 * * * *',
+      'select public.delete_expired_messages();'
+    );
+  else
+    raise notice 'pg_cron is not enabled. Expired messages are also removed when a new message is inserted, while RLS hides them after seven days.';
+  end if;
+exception
+  when undefined_table or invalid_schema_name or undefined_function or insufficient_privilege then
+    raise notice 'Could not schedule pg_cron cleanup: %', sqlerrm;
 end;
 $$;
