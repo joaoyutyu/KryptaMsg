@@ -133,10 +133,19 @@
             </header>
             <div id="message-list" class="message-list" aria-live="polite" aria-relevant="additions"></div>
             <form id="message-form" class="message-form">
-              <label class="message-input-wrap">
-                <span class="sr-only">Escreva uma mensagem</span>
-                <textarea id="message-input" rows="1" placeholder="Digite uma mensagem..." required></textarea>
-              </label>
+              <div class="message-composer">
+                <label class="message-input-wrap">
+                  <span class="sr-only">Escreva uma mensagem</span>
+                  <textarea id="message-input" inputmode="text" rows="1" placeholder="Digite uma mensagem..." required></textarea>
+                </label>
+                <button id="emoji-toggle" class="emoji-toggle" type="button" aria-label="Abrir seletor de emojis" aria-expanded="false" aria-controls="emoji-picker" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <circle cx="12" cy="12" r="9"></circle>
+                    <path d="M8.5 14.2s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"></path>
+                  </svg>
+                </button>
+              </div>
+              <div id="emoji-picker" class="emoji-picker is-hidden" role="group" aria-label="Selecionar emoji"></div>
               <div class="composer-footer">
                 <span id="character-count" class="character-count">0 / 1000</span>
                 <button id="message-submit" class="send-button" type="submit" aria-label="Enviar mensagem">
@@ -180,31 +189,21 @@
           </div>
         </div>
         <form id="profile-form" class="form-stack profile-form">
+          <fieldset class="avatar-selector">
+            <legend>Seu avatar</legend>
+            <div id="profile-avatar-picker" class="avatar-picker" role="group" aria-label="Escolha um avatar de animal"></div>
+          </fieldset>
           <label class="field">
             <span>Nome</span>
             <input id="profile-name" type="text" maxlength="60" required autocomplete="name">
           </label>
           <input id="profile-phone" type="hidden" autocomplete="off">
-          <button class="button button-primary button-wide" type="submit">Salvar nome</button>
+          <button class="button button-primary button-wide" type="submit">Salvar alterações</button>
         </form>
         <p id="profile-notice" class="notice" role="status" aria-live="polite"></p>
-        <section class="key-backup-section" aria-labelledby="key-backup-title">
-          <h3 id="key-backup-title">Segurança e Chaves</h3>
-          <p class="muted key-backup-help">Compare o código com seu contato por outro canal. Guarde o backup em local seguro: ele permite ler suas mensagens.</p>
-          <p class="fingerprint-label">Seu código de segurança</p>
-          <p id="profile-key-fingerprint" class="key-fingerprint">Chave ainda não disponível</p>
-          <label class="field key-backup-field">
-            <span>Backup JSON/JWK</span>
-            <textarea id="key-backup-text" rows="5" spellcheck="false" autocomplete="off" placeholder="Exporte sua chave ou cole um backup para importar"></textarea>
-          </label>
-          <div class="key-backup-actions">
-            <button id="export-key" class="button button-secondary" type="button">Exportar chave de backup</button>
-            <button id="import-key" class="button button-secondary" type="button">Importar chave</button>
-          </div>
-          <p id="key-backup-notice" class="notice" role="status" aria-live="polite"></p>
-        </section>
         <button id="sign-out" class="button button-quiet button-wide" type="button">Sair da conta</button>
       </section>
     </div>
+    <div id="app-toast" class="app-toast" role="status" aria-live="polite"></div>
   </body>
 </html>

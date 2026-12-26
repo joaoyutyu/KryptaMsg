@@ -7,6 +7,20 @@ const PUBLIC_ID_PATTERN = /^KM-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
 const MAX_MESSAGE_LENGTH = 1000;
 const MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MESSAGE_EXPIRY_CHECK_MS = 5 * 60 * 1000;
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const AVATAR_OPTIONS = [
+  { id: "fox", name: "Raposa", glyph: "🦊" },
+  { id: "owl", name: "Coruja", glyph: "🦉" },
+  { id: "wolf", name: "Lobo", glyph: "🐺" },
+  { id: "cat", name: "Gato", glyph: "🐱" },
+  { id: "bear", name: "Urso", glyph: "🐻" },
+  { id: "panther", name: "Pantera", glyph: "🐆" },
+  { id: "tiger", name: "Tigre", glyph: "🐯" },
+  { id: "falcon", name: "Falcão", glyph: "🦅" },
+  { id: "octopus", name: "Polvo", glyph: "🐙" },
+  { id: "rabbit", name: "Coelho", glyph: "🐰" },
+];
+const MESSAGE_EMOJIS = ["🙂", "😂", "😍", "👍", "❤️", "🎉", "🙏", "✨", "👋", "🔒", "😅", "🤔"];
 const elements = {
   authScreen: document.querySelector("#auth-screen"),
   appScreen: document.querySelector("#app-screen"),
@@ -40,6 +54,9 @@ const elements = {
   messageInput: document.querySelector("#message-input"),
   messageSubmit: document.querySelector("#message-submit"),
   characterCount: document.querySelector("#character-count"),
+  emojiToggle: document.querySelector("#emoji-toggle"),
+  emojiPicker: document.querySelector("#emoji-picker"),
+  appToast: document.querySelector("#app-toast"),
   profileOpen: document.querySelector("#profile-open"),
   profileInitial: document.querySelector("#profile-initial"),
   profileHeaderPresenceDot: document.querySelector("#profile-header-presence-dot"),
@@ -53,12 +70,8 @@ const elements = {
   profileCopyId: document.querySelector("#profile-copy-id"),
   profileForm: document.querySelector("#profile-form"),
   profileName: document.querySelector("#profile-name"),
+  profileAvatarPicker: document.querySelector("#profile-avatar-picker"),
   profileNotice: document.querySelector("#profile-notice"),
-  profileKeyFingerprint: document.querySelector("#profile-key-fingerprint"),
-  keyBackupText: document.querySelector("#key-backup-text"),
-  exportKey: document.querySelector("#export-key"),
-  importKey: document.querySelector("#import-key"),
-  keyBackupNotice: document.querySelector("#key-backup-notice"),
   signOut: document.querySelector("#sign-out"),
 };
 
@@ -72,13 +85,20 @@ let activeConversation = null;
 let activeContact = null;
 let activeEncryptionKey = null;
 let realtimeChannel = null;
+let messageEventsChannel = null;
 let presenceChannel = null;
 let onlineUserIds = new Set();
 let messageById = new Map();
+let messageStatusById = new Map();
 let keyRecoveryWarning = "";
 let keyRecoveryWarningIsError = false;
 let presenceNotice = "";
 let conversationOpenSequence = 0;
+let selectedAvatarId = AVATAR_OPTIONS[0].id;
+let profileNativeFullscreenRequested = false;
+let toastTimeout = 0;
+let pendingNotificationCount = 0;
+const handledConversationDeletes = new Set();
 
 const MESSAGE_UNAVAILABLE = "[Mensagem criptografada indisponível neste dispositivo]";
 const KEY_STORAGE_PREFIX = "zaptexto.ecdh.p256.v1:";
@@ -86,6 +106,72 @@ const KEY_STORAGE_PREFIX = "zaptexto.ecdh.p256.v1:";
 function setNotice(element, message, isError = false) {
   element.textContent = message;
   element.classList.toggle("is-error", isError);
+}
+
+function showToast(message) {
+  elements.appToast.textContent = message;
+  elements.appToast.classList.add("is-visible");
+  window.clearTimeout(toastTimeout);
+  toastTimeout = window.setTimeout(() => {
+    elements.appToast.classList.remove("is-visible");
+  }, 4200);
+}
+
+function getAnimalAvatar(avatarId) {
+  return AVATAR_OPTIONS.find((avatar) => avatar.id === avatarId) || AVATAR_OPTIONS[0];
+}
+
+function createAnimalAvatar(avatarId) {
+  const avatar = getAnimalAvatar(avatarId);
+  const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+  svg.setAttribute("viewBox", "0 0 48 48");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("animal-avatar-svg");
+
+  const glyph = document.createElementNS(SVG_NAMESPACE, "text");
+  glyph.setAttribute("x", "24");
+  glyph.setAttribute("y", "25");
+  glyph.setAttribute("text-anchor", "middle");
+  glyph.setAttribute("dominant-baseline", "central");
+  glyph.textContent = avatar.glyph;
+  svg.append(glyph);
+  return svg;
+}
+
+function setAnimalAvatar(element, avatarId) {
+  const avatar = getAnimalAvatar(avatarId);
+  element.dataset.avatarId = avatar.id;
+  element.setAttribute("aria-label", avatar.name);
+  element.replaceChildren(createAnimalAvatar(avatar.id));
+}
+
+function selectProfileAvatar(avatarId) {
+  selectedAvatarId = getAnimalAvatar(avatarId).id;
+  elements.profileAvatarPicker.querySelectorAll(".avatar-choice").forEach((button) => {
+    const isSelected = button.dataset.avatarId === selectedAvatarId;
+    button.classList.toggle("is-selected", isSelected);
+    button.setAttribute("aria-pressed", String(isSelected));
+  });
+  setAnimalAvatar(elements.profileModalInitial, selectedAvatarId);
+}
+
+function initializeAvatarPicker() {
+  const choices = AVATAR_OPTIONS.map((avatar) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "avatar-choice";
+    button.dataset.avatarId = avatar.id;
+    button.setAttribute("aria-label", `Selecionar avatar ${avatar.name}`);
+    button.setAttribute("aria-pressed", "false");
+    button.append(createAnimalAvatar(avatar.id));
+
+    const label = document.createElement("span");
+    label.textContent = avatar.name;
+    button.append(label);
+    button.addEventListener("click", () => selectProfileAvatar(avatar.id));
+    return button;
+  });
+  elements.profileAvatarPicker.replaceChildren(...choices);
 }
 
 function updatePresenceDot(dot, userId) {
@@ -190,7 +276,7 @@ function publicJwkFromPrivate(privateJwk) {
     || typeof privateJwk.y !== "string"
     || typeof privateJwk.d !== "string"
   ) {
-    throw new Error("A chave de backup não é uma chave privada ECDH P-256 válida.");
+    throw new Error("A chave privada armazenada não é uma chave ECDH P-256 válida.");
   }
   return {
     kty: "EC",
@@ -261,14 +347,6 @@ async function fingerprintForPublicJwk(publicJwk) {
     .join(" ");
 }
 
-async function updateOwnKeyFingerprint() {
-  if (!currentKeyPair) {
-    elements.profileKeyFingerprint.textContent = "Chave ainda não disponível";
-    return;
-  }
-  elements.profileKeyFingerprint.textContent = await fingerprintForPublicJwk(currentKeyPair.publicJwk);
-}
-
 function keyStorageKey() {
   return `${KEY_STORAGE_PREFIX}${currentUser.id}`;
 }
@@ -294,7 +372,7 @@ async function initializeKeyPair() {
     try {
       privateJwk = JSON.parse(storedJwk);
     } catch {
-      throw new Error("A chave privada local está inválida. Importe um backup para recuperar as mensagens.");
+      throw new Error("A chave privada local está inválida; este dispositivo não poderá descriptografar mensagens antigas.");
     }
   } else {
     const generated = await crypto.subtle.generateKey(
@@ -305,14 +383,13 @@ async function initializeKeyPair() {
     privateJwk = await crypto.subtle.exportKey("jwk", generated.privateKey);
     localStorage.setItem(keyStorageKey(), JSON.stringify(privateJwk));
     if (currentProfile.public_key) {
-      keyRecoveryWarning = "Uma nova chave foi criada neste dispositivo. Mensagens antigas só poderão ser lidas se você importar o backup da chave anterior.";
+      keyRecoveryWarning = "Uma nova chave foi criada neste dispositivo; mensagens antigas vinculadas à chave anterior não poderão ser descriptografadas aqui.";
     }
   }
 
   const keyPair = await importPrivateJwk(privateJwk);
   await publishPublicKey(keyPair.publicJwk);
   currentKeyPair = keyPair;
-  await updateOwnKeyFingerprint();
 }
 
 function refreshSidebarNotice(message = "", isError = false) {
@@ -416,7 +493,7 @@ async function stopPresence() {
 
 async function deriveConversationKey(contactPublicKey) {
   if (!currentKeyPair) {
-    throw new Error("Sua chave privada não está disponível. Importe um backup no seu perfil.");
+    throw new Error("Sua chave privada não está disponível neste dispositivo.");
   }
   const crypto = cryptoApi();
   const publicJwk = parsePublicJwk(contactPublicKey);
@@ -489,7 +566,7 @@ function showAuthenticatedApp() {
 function showAuthentication() {
   elements.appScreen.classList.add("is-hidden");
   elements.authScreen.classList.remove("is-hidden");
-  elements.profileModal.classList.add("is-hidden");
+  closeProfile();
   document.querySelector(".app-shell").classList.remove("chat-open");
   elements.activeChat.classList.add("is-hidden");
   elements.emptyChat.classList.remove("is-hidden");
@@ -510,9 +587,8 @@ function setAuthMode(mode) {
 }
 
 function setProfilePresentation(profile) {
-  const first = initials(profile.name);
-  elements.profileInitial.textContent = first;
-  elements.profileModalInitial.textContent = first;
+  setAnimalAvatar(elements.profileInitial, profile.avatar_id);
+  selectProfileAvatar(profile.avatar_id);
   elements.profileDisplayName.textContent = profile.name;
   elements.profilePublicId.textContent = profile.public_id;
   elements.profileName.value = profile.name;
@@ -525,7 +601,7 @@ function setProfilePresentation(profile) {
 async function loadProfile() {
   const { data, error } = await supabaseClient
     .from("profiles")
-    .select("id, name, public_id, public_key")
+    .select("id, name, public_id, public_key, avatar_id")
     .eq("id", currentUser.id)
     .single();
 
@@ -549,25 +625,30 @@ async function enterAuthenticatedApp() {
     keyRecoveryWarningIsError = true;
   }
   startPresence();
+  startMessageEvents();
   await loadConversations();
   refreshSidebarNotice();
 }
 
 function makeConversationItem(conversation, contact) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "conversation-item";
-  button.dataset.conversationId = conversation.id;
+  const item = document.createElement("div");
+  item.className = "conversation-item";
+  item.dataset.conversationId = conversation.id;
   if (conversation.id === activeConversationId) {
-    button.classList.add("is-selected");
+    item.classList.add("is-selected");
   }
+
+  const openButton = document.createElement("button");
+  openButton.type = "button";
+  openButton.className = "conversation-open";
+  openButton.setAttribute("aria-label", `Abrir conversa com ${contact.name}`);
 
   const avatarWrap = document.createElement("span");
   avatarWrap.className = "avatar-presence";
 
   const avatar = document.createElement("span");
   avatar.className = "avatar";
-  avatar.textContent = initials(contact.name);
+  setAnimalAvatar(avatar, contact.avatar_id);
 
   const avatarDot = document.createElement("span");
   avatarDot.className = "presence-dot";
@@ -591,11 +672,30 @@ function makeConversationItem(conversation, contact) {
 
   heading.append(name, createPresenceStatus(contact.id));
   details.append(heading, publicId);
-  button.append(avatarWrap, details);
-  button.addEventListener("click", () => {
+  openButton.append(avatarWrap, details);
+  openButton.addEventListener("click", () => {
     void openConversation(conversation, contact);
   });
-  return button;
+
+  const actions = document.createElement("details");
+  actions.className = "conversation-actions";
+  const summary = document.createElement("summary");
+  summary.setAttribute("aria-label", `Ações da conversa com ${contact.name}`);
+  summary.textContent = "⋮";
+  const menu = document.createElement("div");
+  menu.className = "conversation-actions-menu";
+  const deleteButton = document.createElement("button");
+  deleteButton.type = "button";
+  deleteButton.className = "conversation-delete-action";
+  deleteButton.textContent = "Apagar conversa";
+  deleteButton.addEventListener("click", () => {
+    actions.open = false;
+    void deleteConversation(conversation, contact);
+  });
+  menu.append(deleteButton);
+  actions.append(summary, menu);
+  item.append(openButton, actions);
+  return item;
 }
 
 async function getConversationContact(conversationId) {
@@ -652,6 +752,7 @@ function pruneExpiredMessages(now = Date.now()) {
   for (const [messageId, message] of messageById) {
     if (isMessageExpired(message, now)) {
       messageById.delete(messageId);
+      messageStatusById.delete(messageId);
       removedMessages = true;
     }
   }
@@ -662,6 +763,51 @@ function refreshMessageExpiration() {
   if (pruneExpiredMessages()) {
     renderMessages();
   }
+}
+
+function messageDeliveryInfo(message) {
+  if (message.pending) {
+    return { state: "pending", label: "Pendente de confirmação do servidor" };
+  }
+  if (message.read_at) {
+    return { state: "read", label: "Visualizada pelo destinatário" };
+  }
+  if (message.delivered_at) {
+    return { state: "delivered", label: "Entregue ao destinatário" };
+  }
+  return { state: "sent", label: "Salva no servidor; aguardando visualização" };
+}
+
+function createMessageActions(message) {
+  const actions = document.createElement("details");
+  actions.className = "message-actions";
+
+  const summary = document.createElement("summary");
+  summary.setAttribute("aria-label", "Ações da mensagem");
+  summary.textContent = "⋮";
+
+  const menu = document.createElement("div");
+  menu.className = "message-actions-menu";
+  const copyButton = document.createElement("button");
+  copyButton.type = "button";
+  copyButton.textContent = "Copiar texto";
+  copyButton.addEventListener("click", () => {
+    actions.open = false;
+    void copyMessageText(message.id);
+  });
+
+  const deleteButton = document.createElement("button");
+  deleteButton.type = "button";
+  deleteButton.className = "message-delete-action";
+  deleteButton.textContent = "Apagar mensagem";
+  deleteButton.addEventListener("click", () => {
+    actions.open = false;
+    void deleteMessage(message.id);
+  });
+
+  menu.append(copyButton, deleteButton);
+  actions.append(summary, menu);
+  return actions;
 }
 
 function renderMessages() {
@@ -688,12 +834,106 @@ function renderMessages() {
     time.dateTime = message.created_at;
     time.textContent = formatTime(message.created_at);
 
-    bubble.append(body, time);
+    const footer = document.createElement("div");
+    footer.className = "message-meta";
+    footer.append(time);
+    if (message.sender_id === currentUser.id) {
+      const status = messageDeliveryInfo(message);
+      const indicator = document.createElement("span");
+      indicator.className = "message-delivery-status";
+      indicator.dataset.status = status.state;
+      indicator.setAttribute("aria-label", status.label);
+      indicator.title = status.label;
+      for (let index = 0; index < 3; index += 1) {
+        const dot = document.createElement("span");
+        dot.className = "message-delivery-dot";
+        indicator.append(dot);
+      }
+      footer.append(indicator);
+      if (!message.pending) {
+        footer.append(createMessageActions(message));
+      }
+    }
+
+    bubble.append(body, footer);
     row.append(bubble);
     return row;
   });
   elements.messageList.replaceChildren(...nodes);
   elements.messageList.scrollTop = elements.messageList.scrollHeight;
+}
+
+function updateMessageStatus(message) {
+  if (
+    !message
+    || !message.id
+    || message.conversation_id !== activeConversationId
+    || isMessageExpired(message)
+  ) {
+    return;
+  }
+  const status = {
+    delivered_at: message.delivered_at,
+    read_at: message.read_at,
+  };
+  messageStatusById.set(message.id, status);
+  const existing = messageById.get(message.id);
+  if (existing) {
+    messageById.set(message.id, { ...existing, ...status });
+    renderMessages();
+  }
+}
+
+function handleMessageDeleted(message) {
+  if (!message || !message.id) {
+    return;
+  }
+  const wasVisible = messageById.delete(message.id);
+  messageStatusById.delete(message.id);
+  if (wasVisible) {
+    renderMessages();
+  }
+}
+
+async function copyMessageText(messageId) {
+  const message = messageById.get(messageId);
+  if (!message || message.pending) {
+    return;
+  }
+  try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      throw new Error("A cópia não está disponível neste navegador.");
+    }
+    await navigator.clipboard.writeText(message.plaintext);
+    showToast("Texto copiado.");
+  } catch (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível copiar a mensagem.", true);
+  }
+}
+
+async function deleteMessage(messageId) {
+  const message = messageById.get(messageId);
+  if (!message || message.pending || message.sender_id !== currentUser.id) {
+    return;
+  }
+
+  const { data, error } = await supabaseClient
+    .from("messages")
+    .delete()
+    .eq("id", messageId)
+    .select("id")
+    .maybeSingle();
+  if (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível apagar a mensagem.", true);
+    return;
+  }
+  if (!data) {
+    setNotice(elements.sidebarNotice, "A mensagem não existe ou não pode ser apagada.", true);
+    return;
+  }
+  messageById.delete(messageId);
+  messageStatusById.delete(messageId);
+  renderMessages();
 }
 
 async function addEncryptedMessage(message, encryptionKey, conversationId) {
@@ -716,7 +956,8 @@ async function addEncryptedMessage(message, encryptionKey, conversationId) {
   if (conversationId !== activeConversationId || isMessageExpired(message)) {
     return;
   }
-  messageById.set(message.id, { ...message, plaintext });
+  const status = messageStatusById.get(message.id);
+  messageById.set(message.id, { ...message, ...status, plaintext });
   renderMessages();
 }
 
@@ -727,8 +968,195 @@ async function closeRealtimeChannel() {
   }
 }
 
+function isActiveConversationVisible(conversationId) {
+  return conversationId === activeConversationId
+    && document.visibilityState === "visible"
+    && !elements.appScreen.classList.contains("is-hidden")
+    && !elements.activeChat.classList.contains("is-hidden")
+    && document.querySelector(".app-shell").classList.contains("chat-open");
+}
+
+async function markMessagesDelivered(conversationId) {
+  if (!currentUser || !conversationId) {
+    return;
+  }
+  try {
+    const { error } = await supabaseClient.rpc("mark_messages_delivered", {
+      conversation_uuid: conversationId,
+    });
+    if (error) {
+      throw error;
+    }
+  } catch (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível confirmar a entrega.", true);
+  }
+}
+
+async function markMessagesRead(conversationId) {
+  if (!currentUser || !conversationId) {
+    return;
+  }
+  try {
+    const { error } = await supabaseClient.rpc("mark_messages_read", {
+      conversation_uuid: conversationId,
+    });
+    if (error) {
+      throw error;
+    }
+  } catch (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível confirmar a leitura.", true);
+  }
+}
+
+function notifyIncomingMessage() {
+  if (document.visibilityState === "visible") {
+    showToast("Nova mensagem em outra conversa.");
+    return;
+  }
+
+  pendingNotificationCount += 1;
+  if (typeof window.Notification !== "function" || window.Notification.permission !== "granted") {
+    return;
+  }
+  try {
+    const notification = new window.Notification("KryptaMsg", {
+      body: "Você recebeu uma mensagem criptografada.",
+      icon: "kryptamsg-logo.png",
+      tag: "kryptamsg-nova-mensagem",
+    });
+    notification.addEventListener("click", () => window.focus(), { once: true });
+  } catch (error) {
+    console.warn("A notificação local não pôde ser exibida.", error);
+  }
+}
+
+function handleIncomingMessageRealtime(message) {
+  if (!currentUser || !message || message.sender_id === currentUser.id || !message.conversation_id) {
+    return;
+  }
+  const conversationIsVisible = isActiveConversationVisible(message.conversation_id);
+  if (conversationIsVisible) {
+    void markMessagesRead(message.conversation_id);
+  } else {
+    void markMessagesDelivered(message.conversation_id);
+  }
+  if (!conversationIsVisible) {
+    notifyIncomingMessage();
+  }
+}
+
+async function handleConversationDeleted(conversationId) {
+  if (!conversationId || handledConversationDeletes.has(conversationId)) {
+    return;
+  }
+  const conversationItem = Array.from(elements.conversationList.children)
+    .find((item) => item.dataset.conversationId === conversationId);
+  const wasActive = activeConversationId === conversationId;
+  if (!wasActive && !conversationItem) {
+    return;
+  }
+  handledConversationDeletes.add(conversationId);
+  if (wasActive) {
+    await closeRealtimeChannel();
+    if (activeConversationId === conversationId) {
+      activeConversationId = null;
+      activeConversation = null;
+      activeContact = null;
+      activeEncryptionKey = null;
+      messageById = new Map();
+      messageStatusById = new Map();
+      elements.messageList.replaceChildren();
+      elements.activeChat.classList.add("is-hidden");
+      elements.emptyChat.classList.remove("is-hidden");
+      document.querySelector(".app-shell").classList.remove("chat-open");
+    }
+  }
+  if (conversationItem) {
+    conversationItem.remove();
+  }
+  elements.conversationCount.textContent = String(elements.conversationList.children.length);
+  await loadConversations();
+  showToast("A conversa e seu histórico foram apagados.");
+}
+
+async function deleteConversation(conversation, contact) {
+  if (!window.confirm(`Apagar a conversa com ${contact.name}? Todas as mensagens e o histórico serão removidos para ambos.`)) {
+    return;
+  }
+  const { data, error } = await supabaseClient
+    .from("conversations")
+    .delete()
+    .eq("id", conversation.id)
+    .select("id")
+    .maybeSingle();
+  if (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível apagar a conversa.", true);
+    return;
+  }
+  if (!data) {
+    setNotice(elements.sidebarNotice, "A conversa não existe ou não pode ser apagada.", true);
+    return;
+  }
+  await handleConversationDeleted(conversation.id);
+}
+
+async function closeMessageEventsChannel() {
+  if (!messageEventsChannel) {
+    return "";
+  }
+  const channel = messageEventsChannel;
+  messageEventsChannel = null;
+  try {
+    const status = await supabaseClient.removeChannel(channel);
+    if (status !== "ok") {
+      return `Não foi possível remover o canal de mensagens (${status}).`;
+    }
+  } catch (error) {
+    return error.message || "Não foi possível remover o canal de mensagens.";
+  }
+  return "";
+}
+
+function startMessageEvents() {
+  if (!supabaseClient || !currentUser || messageEventsChannel) {
+    return;
+  }
+  const channel = supabaseClient
+    .channel("kryptamsg-message-events")
+    .on(
+      "postgres_changes",
+      { event: "INSERT", schema: "public", table: "messages" },
+      (payload) => handleIncomingMessageRealtime(payload.new),
+    )
+    .on(
+      "postgres_changes",
+      { event: "UPDATE", schema: "public", table: "messages" },
+      (payload) => updateMessageStatus(payload.new),
+    )
+    .on(
+      "postgres_changes",
+      { event: "DELETE", schema: "public", table: "messages" },
+      (payload) => handleMessageDeleted(payload.old),
+    )
+    .on(
+      "postgres_changes",
+      { event: "DELETE", schema: "public", table: "conversations" },
+      (payload) => void handleConversationDeleted(payload.old.id),
+    )
+    .subscribe((status) => {
+      if (messageEventsChannel !== channel) {
+        return;
+      }
+      if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        setNotice(elements.sidebarNotice, "Falha ao conectar às notificações em tempo real.", true);
+      }
+    });
+  messageEventsChannel = channel;
+}
+
 async function openConversation(conversation, contact) {
   refreshMessageExpiration();
+  setEmojiPickerOpen(false);
   const sequence = ++conversationOpenSequence;
   const conversationId = conversation.id;
   await closeRealtimeChannel();
@@ -740,12 +1168,14 @@ async function openConversation(conversation, contact) {
   activeContact = contact;
   activeEncryptionKey = null;
   messageById = new Map();
+  messageStatusById = new Map();
   elements.messageList.replaceChildren();
   elements.messageInput.value = "";
   elements.messageInput.disabled = true;
   elements.messageSubmit.disabled = true;
+  elements.emojiToggle.disabled = true;
   updateCharacterCount();
-  elements.chatAvatar.textContent = initials(contact.name);
+  setAnimalAvatar(elements.chatAvatar, contact.avatar_id);
   elements.chatContactName.textContent = contact.name;
   elements.chatContactPublicId.textContent = contact.public_id;
   elements.chatPresence.dataset.userId = contact.id;
@@ -773,6 +1203,7 @@ async function openConversation(conversation, contact) {
   }
   elements.messageInput.disabled = !activeEncryptionKey;
   elements.messageSubmit.disabled = !activeEncryptionKey;
+  elements.emojiToggle.disabled = !activeEncryptionKey;
   await loadConversations();
 
   if (sequence !== conversationOpenSequence) {
@@ -810,7 +1241,7 @@ async function openConversation(conversation, contact) {
 
   const { data, error } = await supabaseClient
     .from("messages")
-    .select("id, conversation_id, sender_id, body, iv, created_at")
+    .select("id, conversation_id, sender_id, body, iv, created_at, delivered_at, read_at")
     .eq("conversation_id", conversationId)
     .order("created_at", { ascending: true });
 
@@ -821,7 +1252,12 @@ async function openConversation(conversation, contact) {
     setNotice(elements.sidebarNotice, error.message, true);
     return;
   }
-  data.forEach((message) => void addEncryptedMessage(message, encryptionKey, conversationId));
+  await Promise.all(data.map((message) => addEncryptedMessage(message, encryptionKey, conversationId)));
+  if (isActiveConversationVisible(conversationId)) {
+    await markMessagesRead(conversationId);
+  } else {
+    await markMessagesDelivered(conversationId);
+  }
 }
 
 async function startConversation(publicId) {
@@ -961,14 +1397,32 @@ async function handleMessageSubmit(event) {
     return;
   }
   if (!activeEncryptionKey) {
-    setNotice(elements.sidebarNotice, "A chave desta conversa não está disponível. Importe seu backup ou peça ao contato para configurar a chave.", true);
+    setNotice(elements.sidebarNotice, "A chave desta conversa não está disponível neste dispositivo.", true);
     return;
   }
 
   elements.messageSubmit.disabled = true;
   const conversationId = activeConversationId;
+  let pendingMessageId = "";
   try {
     const encrypted = await encryptMessage(body, activeEncryptionKey, conversationId);
+    pendingMessageId = `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    if (conversationId === activeConversationId) {
+      messageById.set(pendingMessageId, {
+        id: pendingMessageId,
+        conversation_id: conversationId,
+        sender_id: currentUser.id,
+        body: encrypted.body,
+        iv: encrypted.iv,
+        created_at: new Date().toISOString(),
+        delivered_at: null,
+        read_at: null,
+        pending: true,
+        plaintext: body,
+      });
+      renderMessages();
+    }
+
     const { data, error } = await supabaseClient
       .from("messages")
       .insert({
@@ -977,25 +1431,31 @@ async function handleMessageSubmit(event) {
         body: encrypted.body,
         iv: encrypted.iv,
       })
-      .select("id, conversation_id, sender_id, body, iv, created_at")
+      .select("id, conversation_id, sender_id, body, iv, created_at, delivered_at, read_at")
       .single();
 
     if (error) {
-      setNotice(elements.sidebarNotice, error.message, true);
-    } else if (conversationId === activeConversationId) {
-      messageById.set(data.id, { ...data, plaintext: body });
+      throw error;
+    }
+    if (conversationId === activeConversationId) {
+      messageById.delete(pendingMessageId);
+      const statusUpdate = messageStatusById.get(data.id);
+      messageById.set(data.id, { ...data, ...statusUpdate, plaintext: body });
       renderMessages();
       elements.messageInput.value = "";
       updateCharacterCount();
       setNotice(elements.sidebarNotice, "");
     }
   } catch (error) {
+    if (pendingMessageId && conversationId === activeConversationId) {
+      messageById.delete(pendingMessageId);
+      renderMessages();
+    }
     setNotice(elements.sidebarNotice, error.message || "Não foi possível enviar a mensagem.", true);
   } finally {
     if (conversationId === activeConversationId) {
       elements.messageInput.disabled = !activeEncryptionKey;
       elements.messageSubmit.disabled = !activeEncryptionKey;
-      elements.messageInput.focus();
     }
   }
 }
@@ -1004,6 +1464,38 @@ function updateCharacterCount() {
   const count = Array.from(elements.messageInput.value).length;
   elements.characterCount.textContent = `${count} / ${MAX_MESSAGE_LENGTH}`;
   elements.characterCount.classList.toggle("is-near-limit", count >= 900);
+}
+
+function setEmojiPickerOpen(isOpen) {
+  elements.emojiPicker.classList.toggle("is-hidden", !isOpen);
+  elements.emojiToggle.setAttribute("aria-expanded", String(isOpen));
+}
+
+function initializeEmojiPicker() {
+  const buttons = MESSAGE_EMOJIS.map((emoji) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "emoji-choice";
+    button.textContent = emoji;
+    button.setAttribute("aria-label", `Inserir ${emoji}`);
+    button.addEventListener("click", () => {
+      const input = elements.messageInput;
+      const start = input.selectionStart ?? input.value.length;
+      const end = input.selectionEnd ?? start;
+      const nextValue = `${input.value.slice(0, start)}${emoji}${input.value.slice(end)}`;
+      if (Array.from(nextValue).length > MAX_MESSAGE_LENGTH) {
+        setNotice(elements.sidebarNotice, "A mensagem deve ter no máximo 1000 caracteres.", true);
+        return;
+      }
+      input.value = nextValue;
+      const cursorPosition = start + emoji.length;
+      input.setSelectionRange(cursorPosition, cursorPosition);
+      updateCharacterCount();
+      setEmojiPickerOpen(false);
+    });
+    return button;
+  });
+  elements.emojiPicker.replaceChildren(...buttons);
 }
 
 async function handleProfileSave(event) {
@@ -1016,9 +1508,9 @@ async function handleProfileSave(event) {
 
   const { data, error } = await supabaseClient
     .from("profiles")
-    .update({ name })
+    .update({ name, avatar_id: selectedAvatarId })
     .eq("id", currentUser.id)
-    .select("id, name, public_id, public_key")
+    .select("id, name, public_id, public_key, avatar_id")
     .single();
 
   if (error) {
@@ -1027,11 +1519,57 @@ async function handleProfileSave(event) {
   }
   currentProfile = data;
   setProfilePresentation(data);
-  setNotice(elements.profileNotice, "Nome atualizado.");
+  setNotice(elements.profileNotice, "Perfil atualizado.");
   await loadConversations();
   if (activeConversationId && activeContact) {
     const refreshedContact = await getConversationContact(activeConversationId);
     activeContact = refreshedContact;
+    setAnimalAvatar(elements.chatAvatar, refreshedContact.avatar_id);
+  }
+}
+
+function openProfile() {
+  setNotice(elements.profileNotice, "");
+  if (currentProfile) {
+    setProfilePresentation(currentProfile);
+  }
+  elements.profileModal.classList.remove("is-hidden");
+  elements.profileModal.classList.add("is-profile-fullscreen");
+  document.body.classList.add("profile-open");
+
+  if (!document.fullscreenEnabled || typeof elements.profileModal.requestFullscreen !== "function") {
+    return;
+  }
+  profileNativeFullscreenRequested = true;
+  try {
+    Promise.resolve(elements.profileModal.requestFullscreen())
+      .then(() => {
+        if (!profileNativeFullscreenRequested && document.fullscreenElement === elements.profileModal) {
+          return document.exitFullscreen().catch((error) => {
+            console.warn("Não foi possível sair do modo de tela cheia nativo.", error);
+          });
+        }
+      })
+      .catch(() => {
+        profileNativeFullscreenRequested = false;
+        setNotice(elements.profileNotice, "Tela cheia do sistema indisponível; usando tela cheia do app.");
+      });
+  } catch {
+    profileNativeFullscreenRequested = false;
+    setNotice(elements.profileNotice, "Tela cheia do sistema indisponível; usando tela cheia do app.");
+  }
+}
+
+function closeProfile() {
+  const shouldExitNativeFullscreen = document.fullscreenElement === elements.profileModal;
+  profileNativeFullscreenRequested = false;
+  elements.profileModal.classList.add("is-hidden");
+  elements.profileModal.classList.remove("is-profile-fullscreen");
+  document.body.classList.remove("profile-open");
+  if (shouldExitNativeFullscreen && typeof document.exitFullscreen === "function") {
+    document.exitFullscreen().catch((error) => {
+      console.warn("Não foi possível sair do modo de tela cheia nativo.", error);
+    });
   }
 }
 
@@ -1047,62 +1585,6 @@ async function handleCopyPublicId() {
   }
 }
 
-function handleKeyExport() {
-  if (!currentKeyPair) {
-    setNotice(elements.keyBackupNotice, "Nenhuma chave privada está disponível neste dispositivo.", true);
-    return;
-  }
-  elements.keyBackupText.value = JSON.stringify(currentKeyPair.privateJwk, null, 2);
-  elements.keyBackupText.focus();
-  elements.keyBackupText.select();
-  setNotice(elements.keyBackupNotice, "Backup pronto. Copie e guarde este texto em local seguro; qualquer pessoa com ele pode ler suas mensagens.");
-}
-
-async function handleKeyImport() {
-  setNotice(elements.keyBackupNotice, "");
-  elements.importKey.disabled = true;
-  let previousStoredKey = null;
-  let storageKey = "";
-  try {
-    let backup;
-    try {
-      backup = JSON.parse(elements.keyBackupText.value);
-    } catch {
-      throw new Error("Cole um backup válido em JSON/JWK.");
-    }
-    const privateJwk = backup && backup.privateKey ? backup.privateKey : backup;
-    const importedPair = await importPrivateJwk(privateJwk);
-    const storageValue = JSON.stringify(privateJwk);
-    storageKey = keyStorageKey();
-    previousStoredKey = localStorage.getItem(storageKey);
-    localStorage.setItem(storageKey, storageValue);
-    try {
-      await publishPublicKey(importedPair.publicJwk);
-    } catch (error) {
-      if (previousStoredKey === null) {
-        localStorage.removeItem(storageKey);
-      } else {
-        localStorage.setItem(storageKey, previousStoredKey);
-      }
-      throw error;
-    }
-
-    currentKeyPair = importedPair;
-    keyRecoveryWarning = "";
-    keyRecoveryWarningIsError = false;
-    await updateOwnKeyFingerprint();
-    refreshSidebarNotice();
-    setNotice(elements.keyBackupNotice, "Chave importada. As mensagens compatíveis com este backup já podem ser lidas.");
-    if (activeConversation && activeContact) {
-      await openConversation(activeConversation, activeContact);
-    }
-  } catch (error) {
-    setNotice(elements.keyBackupNotice, error.message || "Não foi possível importar a chave.", true);
-  } finally {
-    elements.importKey.disabled = false;
-  }
-}
-
 async function handleSignOut() {
   const presenceStopError = await stopPresence();
   const { error } = await supabaseClient.auth.signOut();
@@ -1112,6 +1594,7 @@ async function handleSignOut() {
     return;
   }
   await closeRealtimeChannel();
+  const messageEventsStopError = await closeMessageEventsChannel();
   currentUser = null;
   currentProfile = null;
   currentKeyPair = null;
@@ -1120,29 +1603,35 @@ async function handleSignOut() {
   activeContact = null;
   activeEncryptionKey = null;
   messageById = new Map();
+  messageStatusById = new Map();
   keyRecoveryWarning = "";
   keyRecoveryWarningIsError = false;
   presenceNotice = "";
   onlineUserIds.clear();
+  pendingNotificationCount = 0;
+  handledConversationDeletes.clear();
   refreshPresenceIndicators();
-  elements.keyBackupText.value = "";
-  elements.profileKeyFingerprint.textContent = "Chave ainda não disponível";
   elements.chatKeyFingerprint.textContent = "Chave indisponível";
-  setNotice(elements.keyBackupNotice, "");
   elements.messageInput.disabled = false;
   elements.messageSubmit.disabled = false;
+  elements.emojiToggle.disabled = false;
+  setEmojiPickerOpen(false);
+  elements.appToast.classList.remove("is-visible");
   elements.conversationList.replaceChildren();
   elements.messageList.replaceChildren();
   elements.conversationCount.textContent = "0";
   elements.authForm.reset();
   setAuthMode("login");
   showAuthentication();
-  if (presenceStopError) {
-    setNotice(elements.authNotice, `Sessão encerrada, mas ${presenceStopError}`, true);
+  const cleanupErrors = [presenceStopError, messageEventsStopError].filter(Boolean);
+  if (cleanupErrors.length) {
+    setNotice(elements.authNotice, `Sessão encerrada, mas ${cleanupErrors.join(" ")}`, true);
   }
 }
 
 function configureEvents() {
+  initializeAvatarPicker();
+  initializeEmojiPicker();
   elements.loginTab.addEventListener("click", () => setAuthMode("login"));
   elements.signupTab.addEventListener("click", () => setAuthMode("signup"));
   elements.authForm.addEventListener("submit", (event) => void handleAuthSubmit(event));
@@ -1156,30 +1645,59 @@ function configureEvents() {
     }
   });
   elements.profileOpen.addEventListener("click", () => {
-    setNotice(elements.profileNotice, "");
-    elements.profileModal.classList.remove("is-hidden");
-    elements.profileName.focus();
+    openProfile();
   });
-  elements.profileClose.addEventListener("click", () => elements.profileModal.classList.add("is-hidden"));
+  elements.profileClose.addEventListener("click", closeProfile);
   elements.profileModal.addEventListener("click", (event) => {
     if (event.target === elements.profileModal) {
-      elements.profileModal.classList.add("is-hidden");
+      closeProfile();
     }
   });
   elements.profileForm.addEventListener("submit", (event) => void handleProfileSave(event));
   elements.profileCopyId.addEventListener("click", () => void handleCopyPublicId());
-  elements.exportKey.addEventListener("click", handleKeyExport);
-  elements.importKey.addEventListener("click", () => void handleKeyImport());
   elements.signOut.addEventListener("click", () => void handleSignOut());
+  elements.emojiToggle.addEventListener("click", () => {
+    setEmojiPickerOpen(elements.emojiPicker.classList.contains("is-hidden"));
+  });
+  document.addEventListener("click", (event) => {
+    if (!elements.emojiPicker.contains(event.target) && !elements.emojiToggle.contains(event.target)) {
+      setEmojiPickerOpen(false);
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (!elements.emojiPicker.classList.contains("is-hidden")) {
+      setEmojiPickerOpen(false);
+    } else if (!elements.profileModal.classList.contains("is-hidden")) {
+      closeProfile();
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (profileNativeFullscreenRequested && document.fullscreenElement !== elements.profileModal) {
+      closeProfile();
+    }
+  });
   elements.chatBack.addEventListener("click", () => {
+    setEmojiPickerOpen(false);
     document.querySelector(".app-shell").classList.remove("chat-open");
   });
   window.addEventListener("pagehide", () => {
     void stopPresence();
+    void closeMessageEventsChannel();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       refreshMessageExpiration();
+      if (pendingNotificationCount > 0) {
+        const count = pendingNotificationCount;
+        pendingNotificationCount = 0;
+        showToast(count === 1 ? "Você recebeu uma nova mensagem." : `Você recebeu ${count} novas mensagens.`);
+      }
+      if (activeConversationId && isActiveConversationVisible(activeConversationId)) {
+        void markMessagesRead(activeConversationId);
+      }
     }
   });
   window.setInterval(refreshMessageExpiration, MESSAGE_EXPIRY_CHECK_MS);

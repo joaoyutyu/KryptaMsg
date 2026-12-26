@@ -4,6 +4,7 @@ create table if not exists public.profiles (
   phone text not null unique check (phone ~ '^55[0-9]{10,11}$'),
   public_id text,
   public_key text,
+  avatar_id text not null default 'fox',
   created_at timestamptz not null default now()
 );
 
@@ -12,6 +13,24 @@ alter table public.profiles
 
 alter table public.profiles
   add column if not exists public_key text;
+
+alter table public.profiles
+  add column if not exists avatar_id text;
+
+update public.profiles
+set avatar_id = 'fox'
+where avatar_id is null
+  or avatar_id not in ('fox', 'owl', 'wolf', 'cat', 'bear', 'panther', 'tiger', 'falcon', 'octopus', 'rabbit');
+
+alter table public.profiles
+  alter column avatar_id set default 'fox',
+  alter column avatar_id set not null;
+
+alter table public.profiles
+  drop constraint if exists profiles_avatar_id_check;
+alter table public.profiles
+  add constraint profiles_avatar_id_check
+  check (avatar_id in ('fox', 'owl', 'wolf', 'cat', 'bear', 'panther', 'tiger', 'falcon', 'octopus', 'rabbit'));
 
 create or replace function public.assign_profile_public_id()
 returns trigger
@@ -86,11 +105,20 @@ create table if not exists public.messages (
   sender_id uuid not null references auth.users (id) on delete cascade,
   body text not null,
   iv text,
+  delivered_at timestamptz,
+  read_at timestamptz,
   created_at timestamptz not null default now()
 );
 
+alter table public.conversations replica identity full;
+alter table public.messages replica identity full;
+
 alter table public.messages
   add column if not exists iv text;
+alter table public.messages
+  add column if not exists delivered_at timestamptz;
+alter table public.messages
+  add column if not exists read_at timestamptz;
 
 alter table public.messages
   drop constraint if exists messages_body_check;
@@ -185,10 +213,11 @@ revoke all on public.messages from public, anon, authenticated;
 
 grant usage on schema public to authenticated;
 grant select on public.profiles to authenticated;
-grant update (name, public_key) on public.profiles to authenticated;
-grant select, insert on public.conversations to authenticated;
+grant update (name, public_key, avatar_id) on public.profiles to authenticated;
+grant select, insert, delete on public.conversations to authenticated;
 grant select on public.messages to authenticated;
 grant insert (conversation_id, sender_id, body, iv) on public.messages to authenticated;
+grant delete on public.messages to authenticated;
 
 drop policy if exists "Users can view their own profile" on public.profiles;
 create policy "Users can view their own profile"
@@ -218,6 +247,14 @@ create policy "Participants can create their conversations"
       user1_id = (select auth.uid())
       or user2_id = (select auth.uid())
     )
+  );
+
+drop policy if exists "Participants can delete their conversations" on public.conversations;
+create policy "Participants can delete their conversations"
+  on public.conversations for delete to authenticated
+  using (
+    user1_id = (select auth.uid())
+    or user2_id = (select auth.uid())
   );
 
 drop policy if exists "Participants can view conversation messages" on public.messages;
@@ -254,10 +291,26 @@ create policy "Participants can send text messages"
     )
   );
 
+drop policy if exists "Participants can delete their sent messages" on public.messages;
+create policy "Participants can delete their sent messages"
+  on public.messages for delete to authenticated
+  using (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1
+      from public.conversations c
+      where c.id = messages.conversation_id
+        and (
+          c.user1_id = (select auth.uid())
+          or c.user2_id = (select auth.uid())
+        )
+    )
+  );
+
 drop function if exists public.find_profile_by_phone(text);
 drop function if exists public.find_profile_by_public_id(text);
 create function public.find_profile_by_public_id(public_id_input text)
-returns table (id uuid, name text, public_id text, public_key text)
+returns table (id uuid, name text, public_id text, public_key text, avatar_id text)
 language plpgsql
 security definer
 set search_path = ''
@@ -273,7 +326,7 @@ begin
   end if;
 
   return query
-    select p.id, p.name, p.public_id, p.public_key
+    select p.id, p.name, p.public_id, p.public_key, p.avatar_id
     from public.profiles p
     where p.public_id = normalized_public_id
       and p.id <> (select auth.uid())
@@ -283,7 +336,7 @@ $$;
 
 drop function if exists public.get_conversation_contact(uuid);
 create function public.get_conversation_contact(conversation_uuid uuid)
-returns table (id uuid, name text, public_id text, public_key text)
+returns table (id uuid, name text, public_id text, public_key text, avatar_id text)
 language plpgsql
 security definer
 set search_path = ''
@@ -294,7 +347,7 @@ begin
   end if;
 
   return query
-    select p.id, p.name, p.public_id, p.public_key
+    select p.id, p.name, p.public_id, p.public_key, p.avatar_id
     from public.conversations c
     join public.profiles p
       on p.id = case
@@ -309,11 +362,80 @@ begin
 end;
 $$;
 
+drop function if exists public.mark_messages_delivered(uuid);
+create function public.mark_messages_delivered(conversation_uuid uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if auth.uid() is null then
+    raise exception 'Autenticação necessária.';
+  end if;
+  if not exists (
+    select 1
+    from public.conversations c
+    where c.id = conversation_uuid
+      and (
+        c.user1_id = (select auth.uid())
+        or c.user2_id = (select auth.uid())
+      )
+  ) then
+    raise exception 'Conversa não encontrada ou acesso não permitido.';
+  end if;
+
+  update public.messages m
+  set delivered_at = coalesce(m.delivered_at, now())
+  where m.conversation_id = conversation_uuid
+    and m.sender_id <> (select auth.uid())
+    and m.delivered_at is null
+    and m.created_at >= now() - interval '7 days';
+end;
+$$;
+
+drop function if exists public.mark_messages_read(uuid);
+create function public.mark_messages_read(conversation_uuid uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if auth.uid() is null then
+    raise exception 'Autenticação necessária.';
+  end if;
+  if not exists (
+    select 1
+    from public.conversations c
+    where c.id = conversation_uuid
+      and (
+        c.user1_id = (select auth.uid())
+        or c.user2_id = (select auth.uid())
+      )
+  ) then
+    raise exception 'Conversa não encontrada ou acesso não permitido.';
+  end if;
+
+  update public.messages m
+  set delivered_at = coalesce(m.delivered_at, now()),
+      read_at = coalesce(m.read_at, now())
+  where m.conversation_id = conversation_uuid
+    and m.sender_id <> (select auth.uid())
+    and m.read_at is null
+    and m.created_at >= now() - interval '7 days';
+end;
+$$;
+
 revoke all on function public.assign_profile_public_id() from public, anon, authenticated;
 revoke all on function public.find_profile_by_public_id(text) from public, anon;
 revoke all on function public.get_conversation_contact(uuid) from public, anon;
+revoke all on function public.mark_messages_delivered(uuid) from public, anon;
+revoke all on function public.mark_messages_read(uuid) from public, anon;
 grant execute on function public.find_profile_by_public_id(text) to authenticated;
 grant execute on function public.get_conversation_contact(uuid) to authenticated;
+grant execute on function public.mark_messages_delivered(uuid) to authenticated;
+grant execute on function public.mark_messages_read(uuid) to authenticated;
 
 do $$
 begin
@@ -327,6 +449,17 @@ begin
     )
   then
     execute 'alter publication supabase_realtime add table public.messages';
+  end if;
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+    and not exists (
+      select 1
+      from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public'
+        and tablename = 'conversations'
+    )
+  then
+    execute 'alter publication supabase_realtime add table public.conversations';
   end if;
 end;
 $$;
