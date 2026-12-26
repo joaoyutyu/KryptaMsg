@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#111b21">
+    <meta name="description" content="Mensagens de texto privadas e em tempo real.">
+    <title>ZapTexto</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main id="auth-screen" class="auth-screen">
+      <section class="auth-card" aria-labelledby="app-title">
+        <div class="brand-mark" aria-hidden="true">Z</div>
+        <p class="eyebrow">MENSAGENS PRIVADAS</p>
+        <h1 id="app-title">ZapTexto</h1>
+        <p class="muted auth-intro">Converse com quem importa, só por texto.</p>
+
+        <div class="auth-tabs" role="tablist" aria-label="Acesso à conta">
+          <button id="login-tab" class="auth-tab is-active" type="button" role="tab" aria-selected="true">Entrar</button>
+          <button id="signup-tab" class="auth-tab" type="button" role="tab" aria-selected="false">Criar conta</button>
+        </div>
+
+        <form id="auth-form" class="form-stack">
+          <label id="name-field" class="field is-hidden">
+            <span>Nome</span>
+            <input id="auth-name" name="name" type="text" autocomplete="name" maxlength="60" placeholder="Como podemos chamar você?">
+          </label>
+          <label class="field">
+            <span>Telefone</span>
+            <input id="auth-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="(11) 91234-5678" required>
+            <small>Use um número do Brasil; o DDI 55 será adicionado se necessário.</small>
+          </label>
+          <label class="field">
+            <span>Senha</span>
+            <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="6" required>
+          </label>
+          <button id="auth-submit" class="button button-primary button-wide" type="submit">Entrar</button>
+        </form>
+        <p id="auth-notice" class="notice" role="status" aria-live="polite"></p>
+      </section>
+    </main>
+
+    <main id="app-screen" class="app-screen is-hidden">
+      <div class="app-shell">
+        <aside id="sidebar" class="sidebar">
+          <header class="sidebar-header">
+            <div class="brand-lockup">
+              <div class="brand-mark brand-mark-small" aria-hidden="true">Z</div>
+              <span>ZapTexto</span>
+            </div>
+            <button id="profile-open" class="icon-button profile-button" type="button" aria-label="Abrir perfil">
+              <span id="profile-initial" class="avatar avatar-small">?</span>
+            </button>
+          </header>
+
+          <form id="search-form" class="search-form">
+            <label class="search-box">
+              <span class="sr-only">Buscar contato pelo telefone</span>
+              <span class="search-icon" aria-hidden="true"></span>
+              <input id="contact-phone" type="tel" inputmode="tel" placeholder="Número de telefone" autocomplete="off">
+            </label>
+            <button class="button button-primary search-button" type="submit">Buscar</button>
+          </form>
+          <p class="sidebar-hint">Encontre pessoas pelo número de telefone</p>
+
+          <div class="section-heading">
+            <h2>Conversas</h2>
+            <span id="conversation-count" class="count-badge">0</span>
+          </div>
+          <div id="conversation-list" class="conversation-list"></div>
+          <p id="sidebar-notice" class="notice sidebar-notice" role="status" aria-live="polite"></p>
+        </aside>
+
+        <section id="chat-panel" class="chat-panel" aria-label="Conversa">
+          <div id="empty-chat" class="empty-chat">
+            <div class="empty-chat-art" aria-hidden="true">
+              <span class="empty-bubble empty-bubble-one"></span>
+              <span class="empty-bubble empty-bubble-two"></span>
+              <span class="empty-bubble empty-bubble-three"></span>
+            </div>
+            <h1>Suas conversas, em um só lugar</h1>
+            <p>Busque alguém pelo telefone para começar uma conversa.</p>
+            <span class="text-only-note">Mensagens de texto · até 1000 caracteres</span>
+          </div>
+
+          <div id="active-chat" class="active-chat is-hidden">
+            <header class="chat-header">
+              <button id="chat-back" class="icon-button back-button" type="button" aria-label="Voltar para conversas">
+                <span class="back-arrow" aria-hidden="true"></span>
+              </button>
+              <span id="chat-avatar" class="avatar">?</span>
+              <div class="chat-contact">
+                <h1 id="chat-contact-name">Contato</h1>
+                <p id="chat-contact-phone"></p>
+                <p class="fingerprint-label">Código de segurança · compare com o contato</p>
+                <p id="chat-key-fingerprint" class="key-fingerprint">Aguardando chave</p>
+              </div>
+              <span id="realtime-indicator" class="connection-indicator" aria-label="Conectando"></span>
+            </header>
+            <div id="message-list" class="message-list" aria-live="polite" aria-relevant="additions"></div>
+            <form id="message-form" class="message-form">
+              <label class="message-input-wrap">
+                <span class="sr-only">Escreva uma mensagem</span>
+                <textarea id="message-input" rows="1" placeholder="Digite uma mensagem..." required></textarea>
+              </label>
+              <div class="composer-footer">
+                <span id="character-count" class="character-count">0 / 1000</span>
+                <button id="message-submit" class="send-button" type="submit" aria-label="Enviar mensagem">
+                  <span class="send-icon" aria-hidden="true"></span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <div id="profile-modal" class="modal-backdrop is-hidden" role="presentation">
+      <section class="profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+        <header class="modal-header">
+          <div>
+            <p class="eyebrow">SUA CONTA</p>
+            <h2 id="profile-title">Perfil</h2>
+          </div>
+          <button id="profile-close" class="icon-button close-button" type="button" aria-label="Fechar perfil">×</button>
+        </header>
+        <div class="profile-identity">
+          <span id="profile-modal-initial" class="avatar avatar-large">?</span>
+          <div>
+            <p id="profile-display-name" class="profile-display-name"></p>
+            <p id="profile-display-phone" class="muted"></p>
+          </div>
+        </div>
+        <form id="profile-form" class="form-stack">
+          <label class="field">
+            <span>Nome</span>
+            <input id="profile-name" type="text" maxlength="60" required autocomplete="name">
+          </label>
+          <label class="field">
+            <span>Telefone</span>
+            <input id="profile-phone" type="tel" disabled>
+          </label>
+          <button class="button button-primary button-wide" type="submit">Salvar nome</button>
+        </form>
+        <p id="profile-notice" class="notice" role="status" aria-live="polite"></p>
+        <section class="key-backup-section" aria-labelledby="key-backup-title">
+          <h3 id="key-backup-title">Criptografia ponta a ponta</h3>
+          <p class="muted key-backup-help">Compare o código com seu contato por outro canal. Guarde o backup em local seguro: ele permite ler suas mensagens.</p>
+          <p class="fingerprint-label">Seu código de segurança</p>
+          <p id="profile-key-fingerprint" class="key-fingerprint">Chave ainda não disponível</p>
+          <label class="field key-backup-field">
+            <span>Backup JSON/JWK</span>
+            <textarea id="key-backup-text" rows="5" spellcheck="false" autocomplete="off" placeholder="Exporte sua chave ou cole um backup para importar"></textarea>
+          </label>
+          <div class="key-backup-actions">
+            <button id="export-key" class="button button-secondary" type="button">Exportar chave de backup</button>
+            <button id="import-key" class="button button-secondary" type="button">Importar chave</button>
+          </div>
+          <p id="key-backup-notice" class="notice" role="status" aria-live="polite"></p>
+        </section>
+        <button id="sign-out" class="button button-quiet button-wide" type="button">Sair da conta</button>
+      </section>
+    </div>
+  </body>
+</html>
