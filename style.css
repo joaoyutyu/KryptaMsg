@@ -1209,6 +1209,46 @@ button:disabled {
   stroke-width: 1.6;
 }
 
+.audio-record.is-recording {
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.audio-timer {
+  color: #fca5a5;
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.voice-player {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 180px;
+}
+
+.voice-player button {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border: 0;
+  border-radius: 50%;
+  background: #7c3aed;
+  color: white;
+  cursor: pointer;
+}
+
+.voice-player input {
+  min-width: 50px;
+  width: 100px;
+  accent-color: #a78bfa;
+}
+
+.voice-player span {
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
 .emoji-picker {
   position: absolute;
   z-index: 5;

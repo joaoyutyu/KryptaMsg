@@ -1,12 +1,30 @@
+-- Disable the previous retention job before changing any message data.
+do $$
+declare
+  job record;
+begin
+  if exists (select 1 from pg_catalog.pg_extension where extname = 'pg_cron') then
+    for job in execute 'select jobid from cron.job where jobname = $1'
+      using 'kryptamsg-delete-expired-messages'
+    loop
+      perform cron.unschedule(job.jobid);
+    end loop;
+  end if;
+end;
+$$;
+
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   name text not null check (char_length(btrim(name)) between 1 and 60),
-  phone text not null unique check (phone ~ '^55[0-9]{10,11}$'),
+  phone text unique check (phone ~ '^55[0-9]{10,11}$'),
   public_id text,
   public_key text,
   avatar_id text not null default 'fox',
   created_at timestamptz not null default now()
 );
+
+alter table public.profiles
+  alter column phone drop not null;
 
 alter table public.profiles
   add column if not exists public_id text;
@@ -119,6 +137,51 @@ alter table public.messages
   add column if not exists delivered_at timestamptz;
 alter table public.messages
   add column if not exists read_at timestamptz;
+alter table public.messages
+  add column if not exists sender_saved boolean not null default false;
+alter table public.messages
+  add column if not exists recipient_saved boolean not null default false;
+alter table public.messages
+  add column if not exists msg_type text not null default 'text';
+alter table public.messages
+  add column if not exists audio_path text;
+alter table public.messages
+  add column if not exists audio_duration_sec integer;
+alter table public.messages
+  add column if not exists audio_downloaded_at timestamptz;
+
+alter table public.messages drop constraint if exists messages_audio_fields_check;
+alter table public.messages add constraint messages_audio_fields_check check (
+  (msg_type = 'text' and audio_path is null and audio_duration_sec is null and audio_downloaded_at is null)
+  or (msg_type = 'audio' and audio_duration_sec is not null and audio_duration_sec between 1 and 30
+      and ((audio_path is not null and audio_path = conversation_id::text || '/' || id::text and audio_downloaded_at is null)
+        or (audio_path is null and audio_downloaded_at is not null)))
+);
+
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('voice-messages', 'voice-messages', false, 524288)
+on conflict (id) do update set public = false, file_size_limit = 524288;
+
+drop policy if exists "Voice participants can download" on storage.objects;
+create policy "Voice participants can download" on storage.objects for select to authenticated
+using (bucket_id = 'voice-messages' and exists (
+  select 1 from public.conversations c
+  where c.id::text = (storage.foldername(name))[1]
+    and (c.user1_id = auth.uid() or c.user2_id = auth.uid())
+));
+drop policy if exists "Voice senders can upload" on storage.objects;
+create policy "Voice senders can upload" on storage.objects for insert to authenticated
+with check (bucket_id = 'voice-messages' and exists (
+  select 1 from public.messages m where m.audio_path = name
+    and m.msg_type = 'audio' and m.sender_id = auth.uid()
+));
+drop policy if exists "Voice participants can delete" on storage.objects;
+create policy "Voice participants can delete" on storage.objects for delete to authenticated
+using (bucket_id = 'voice-messages' and exists (
+  select 1 from public.conversations c
+  where c.id::text = (storage.foldername(name))[1]
+    and (c.user1_id = auth.uid() or c.user2_id = auth.uid())
+));
 
 alter table public.messages
   drop constraint if exists messages_body_check;
@@ -141,39 +204,21 @@ create index if not exists messages_conversation_created_at_idx
 create index if not exists messages_created_at_idx
   on public.messages (created_at);
 
-create or replace function public.delete_expired_messages()
-returns void
-language plpgsql
-security definer
-set search_path = ''
-as $$
-begin
-  delete from public.messages
-  where created_at < now() - interval '7 days';
-end;
-$$;
-
-revoke all on function public.delete_expired_messages() from public, anon, authenticated;
-
-create or replace function public.cleanup_expired_messages_after_insert()
-returns trigger
-language plpgsql
-security definer
-set search_path = ''
-as $$
-begin
-  perform public.delete_expired_messages();
-  return null;
-end;
-$$;
-
-revoke all on function public.cleanup_expired_messages_after_insert() from public, anon, authenticated;
-
 drop trigger if exists messages_cleanup_expired_after_insert on public.messages;
-create trigger messages_cleanup_expired_after_insert
-  after insert on public.messages
-  for each statement
-  execute function public.cleanup_expired_messages_after_insert();
+drop function if exists public.cleanup_expired_messages_after_insert();
+drop function if exists public.delete_expired_messages();
+
+create table if not exists public.message_events (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.conversations (id) on delete cascade,
+  message_id uuid not null,
+  recipient_id uuid not null references auth.users (id) on delete cascade,
+  actor_id uuid not null references auth.users (id) on delete cascade,
+  kind text not null check (kind in ('delivered', 'read', 'delete')),
+  created_at timestamptz not null default now()
+);
+create index if not exists message_events_recipient_idx
+  on public.message_events (recipient_id, created_at);
 
 create or replace function public.create_profile_for_new_user()
 returns trigger
@@ -183,41 +228,50 @@ set search_path = ''
 as $$
 declare
   profile_name text := btrim(coalesce(new.raw_user_meta_data ->> 'name', ''));
-  profile_phone text := coalesce(new.raw_user_meta_data ->> 'phone', '');
 begin
+  if tg_op = 'UPDATE' and exists (select 1 from public.profiles where id = new.id) then
+    return new;
+  end if;
   if char_length(profile_name) not between 1 and 60 then
     raise exception 'Nome deve ter entre 1 e 60 caracteres.';
   end if;
-  if profile_phone !~ '^55[0-9]{10,11}$' then
-    raise exception 'Telefone brasileiro inválido.';
+  if new.email is null or btrim(new.email) = '' then
+    raise exception 'Novos cadastros exigem um e-mail.';
   end if;
 
-  insert into public.profiles (id, name, phone)
-  values (new.id, profile_name, profile_phone);
+  if new.email_confirmed_at is null then
+    return new;
+  end if;
+  insert into public.profiles (id, name)
+  values (new.id, profile_name);
   return new;
 end;
 $$;
 
+revoke all on function public.create_profile_for_new_user() from public, anon, authenticated;
+
 drop trigger if exists on_auth_user_created_profile on auth.users;
 create trigger on_auth_user_created_profile
-  after insert on auth.users
+  after insert or update of email_confirmed_at on auth.users
   for each row execute function public.create_profile_for_new_user();
 
 alter table public.profiles enable row level security;
 alter table public.conversations enable row level security;
 alter table public.messages enable row level security;
+alter table public.message_events enable row level security;
 
 revoke all on public.profiles from public, anon, authenticated;
 revoke all on public.conversations from public, anon, authenticated;
 revoke all on public.messages from public, anon, authenticated;
+revoke all on public.message_events from public, anon, authenticated;
 
 grant usage on schema public to authenticated;
 grant select on public.profiles to authenticated;
 grant update (name, public_key, avatar_id) on public.profiles to authenticated;
-grant select, insert, delete on public.conversations to authenticated;
+grant select, insert on public.conversations to authenticated;
 grant select on public.messages to authenticated;
-grant insert (conversation_id, sender_id, body, iv) on public.messages to authenticated;
-grant delete on public.messages to authenticated;
+grant insert (id, conversation_id, sender_id, body, iv, sender_saved, msg_type, audio_path, audio_duration_sec) on public.messages to authenticated;
+grant select, delete on public.message_events to authenticated;
 
 drop policy if exists "Users can view their own profile" on public.profiles;
 create policy "Users can view their own profile"
@@ -250,19 +304,12 @@ create policy "Participants can create their conversations"
   );
 
 drop policy if exists "Participants can delete their conversations" on public.conversations;
-create policy "Participants can delete their conversations"
-  on public.conversations for delete to authenticated
-  using (
-    user1_id = (select auth.uid())
-    or user2_id = (select auth.uid())
-  );
 
 drop policy if exists "Participants can view conversation messages" on public.messages;
 create policy "Participants can view conversation messages"
   on public.messages for select to authenticated
   using (
-    messages.created_at >= now() - interval '7 days'
-    and exists (
+    exists (
       select 1
       from public.conversations c
       where c.id = messages.conversation_id
@@ -278,8 +325,11 @@ create policy "Participants can send text messages"
   on public.messages for insert to authenticated
   with check (
     sender_id = (select auth.uid())
+    and sender_saved
+    and not recipient_saved
     and iv is not null
     and body ~ '^[A-Za-z0-9+/]+={0,2}$'
+    and (msg_type = 'text' or (msg_type = 'audio' and audio_path = conversation_id::text || '/' || id::text))
     and exists (
       select 1
       from public.conversations c
@@ -292,20 +342,12 @@ create policy "Participants can send text messages"
   );
 
 drop policy if exists "Participants can delete their sent messages" on public.messages;
-create policy "Participants can delete their sent messages"
-  on public.messages for delete to authenticated
-  using (
-    sender_id = (select auth.uid())
-    and exists (
-      select 1
-      from public.conversations c
-      where c.id = messages.conversation_id
-        and (
-          c.user1_id = (select auth.uid())
-          or c.user2_id = (select auth.uid())
-        )
-    )
-  );
+drop policy if exists "Recipients can view message events" on public.message_events;
+create policy "Recipients can view message events" on public.message_events
+  for select to authenticated using (recipient_id = (select auth.uid()));
+drop policy if exists "Recipients can acknowledge message events" on public.message_events;
+create policy "Recipients can acknowledge message events" on public.message_events
+  for delete to authenticated using (recipient_id = (select auth.uid()));
 
 drop function if exists public.find_profile_by_phone(text);
 drop function if exists public.find_profile_by_public_id(text);
@@ -363,79 +405,115 @@ end;
 $$;
 
 drop function if exists public.mark_messages_delivered(uuid);
-create function public.mark_messages_delivered(conversation_uuid uuid)
+drop function if exists public.mark_messages_read(uuid);
+
+create or replace function public.acknowledge_message(message_uuid uuid)
 returns void
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  item public.messages%rowtype;
 begin
-  if auth.uid() is null then
-    raise exception 'Autenticação necessária.';
-  end if;
-  if not exists (
-    select 1
-    from public.conversations c
-    where c.id = conversation_uuid
-      and (
-        c.user1_id = (select auth.uid())
-        or c.user2_id = (select auth.uid())
-      )
-  ) then
-    raise exception 'Conversa não encontrada ou acesso não permitido.';
+  select m.* into item
+  from public.messages m
+  join public.conversations c on c.id = m.conversation_id
+  where m.id = message_uuid
+    and (c.user1_id = auth.uid() or c.user2_id = auth.uid())
+  for update of m;
+  if not found then
+    -- Retrying after a successful acknowledgement is harmless.
+    return;
   end if;
 
-  update public.messages m
-  set delivered_at = coalesce(m.delivered_at, now())
-  where m.conversation_id = conversation_uuid
-    and m.sender_id <> (select auth.uid())
-    and m.delivered_at is null
-    and m.created_at >= now() - interval '7 days';
+  if item.sender_id = auth.uid() then
+    item.sender_saved := true;
+  else
+    if item.msg_type = 'audio' and item.audio_downloaded_at is null then
+      raise exception 'O áudio ainda não foi salvo e removido do armazenamento.';
+    end if;
+    if not item.recipient_saved then
+      insert into public.message_events (conversation_id, message_id, recipient_id, actor_id, kind)
+      values (item.conversation_id, item.id, item.sender_id, auth.uid(), 'delivered');
+    end if;
+    item.recipient_saved := true;
+  end if;
+
+  if item.sender_saved and item.recipient_saved then
+    delete from public.messages where id = item.id;
+  else
+    update public.messages
+    set sender_saved = item.sender_saved, recipient_saved = item.recipient_saved
+    where id = item.id;
+  end if;
 end;
 $$;
 
-drop function if exists public.mark_messages_read(uuid);
-create function public.mark_messages_read(conversation_uuid uuid)
+create or replace function public.complete_audio_download(message_uuid uuid)
 returns void
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  item public.messages%rowtype;
 begin
-  if auth.uid() is null then
-    raise exception 'Autenticação necessária.';
-  end if;
-  if not exists (
-    select 1
-    from public.conversations c
-    where c.id = conversation_uuid
-      and (
-        c.user1_id = (select auth.uid())
-        or c.user2_id = (select auth.uid())
-      )
+  select m.* into item
+  from public.messages m join public.conversations c on c.id = m.conversation_id
+  where m.id = message_uuid and m.msg_type = 'audio'
+    and m.sender_id <> auth.uid()
+    and (c.user1_id = auth.uid() or c.user2_id = auth.uid())
+  for update of m;
+  if not found then return; end if;
+  if item.audio_path is not null and exists (
+    select 1 from storage.objects where bucket_id = 'voice-messages' and name = item.audio_path
   ) then
+    raise exception 'O arquivo ainda está no armazenamento.';
+  end if;
+  update public.messages set audio_path = null, audio_downloaded_at = coalesce(audio_downloaded_at, now())
+  where id = item.id;
+end;
+$$;
+
+create or replace function public.send_message_event(conversation_uuid uuid, message_uuid uuid, event_kind text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  other_user uuid;
+begin
+  if auth.uid() is null or event_kind not in ('delete', 'read') then
+    raise exception 'Evento inválido.';
+  end if;
+  select case when c.user1_id = auth.uid() then c.user2_id else c.user1_id end
+    into other_user
+  from public.conversations c
+  where c.id = conversation_uuid and (c.user1_id = auth.uid() or c.user2_id = auth.uid());
+  if other_user is null then
     raise exception 'Conversa não encontrada ou acesso não permitido.';
   end if;
-
-  update public.messages m
-  set delivered_at = coalesce(m.delivered_at, now()),
-      read_at = coalesce(m.read_at, now())
-  where m.conversation_id = conversation_uuid
-    and m.sender_id <> (select auth.uid())
-    and m.read_at is null
-    and m.created_at >= now() - interval '7 days';
+  if event_kind = 'delete' then
+    delete from public.messages where id = message_uuid and conversation_id = conversation_uuid;
+  end if;
+  insert into public.message_events (conversation_id, message_id, recipient_id, actor_id, kind)
+  values (conversation_uuid, message_uuid, other_user, auth.uid(), event_kind);
 end;
 $$;
 
 revoke all on function public.assign_profile_public_id() from public, anon, authenticated;
 revoke all on function public.find_profile_by_public_id(text) from public, anon;
 revoke all on function public.get_conversation_contact(uuid) from public, anon;
-revoke all on function public.mark_messages_delivered(uuid) from public, anon;
-revoke all on function public.mark_messages_read(uuid) from public, anon;
+revoke all on function public.acknowledge_message(uuid) from public, anon;
+revoke all on function public.complete_audio_download(uuid) from public, anon;
+revoke all on function public.send_message_event(uuid, uuid, text) from public, anon;
 grant execute on function public.find_profile_by_public_id(text) to authenticated;
 grant execute on function public.get_conversation_contact(uuid) to authenticated;
-grant execute on function public.mark_messages_delivered(uuid) to authenticated;
-grant execute on function public.mark_messages_read(uuid) to authenticated;
+grant execute on function public.acknowledge_message(uuid) to authenticated;
+grant execute on function public.complete_audio_download(uuid) to authenticated;
+grant execute on function public.send_message_event(uuid, uuid, text) to authenticated;
 
 do $$
 begin
@@ -461,40 +539,12 @@ begin
   then
     execute 'alter publication supabase_realtime add table public.conversations';
   end if;
-end;
-$$;
-
-do $$
-declare
-  existing_job_id bigint;
-begin
-  if exists (
-    select 1
-    from pg_catalog.pg_extension
-    where extname = 'pg_cron'
-  ) then
-    select jobid
-      into existing_job_id
-    from cron.job
-    where jobname = 'kryptamsg-delete-expired-messages'
-      and username = current_user
-    order by jobid
-    limit 1;
-
-    if existing_job_id is not null then
-      perform cron.unschedule(existing_job_id);
-    end if;
-
-    perform cron.schedule(
-      'kryptamsg-delete-expired-messages',
-      '0 * * * *',
-      'select public.delete_expired_messages();'
-    );
-  else
-    raise notice 'pg_cron is not enabled. Expired messages are also removed when a new message is inserted, while RLS hides them after seven days.';
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+    and not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'message_events'
+    ) then
+    execute 'alter publication supabase_realtime add table public.message_events';
   end if;
-exception
-  when undefined_table or invalid_schema_name or undefined_function or insufficient_privilege then
-    raise notice 'Could not schedule pg_cron cleanup: %', sqlerrm;
 end;
 $$;

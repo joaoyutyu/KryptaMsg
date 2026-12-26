@@ -2,11 +2,11 @@
 const SUPABASE_URL = "https://opbcgspoznvflzublycf.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_SmB5JdcSX1x9raCsrSTVCw_inAWduxv";
 
-const PHONE_PATTERN = /^55\d{10,11}$/;
 const PUBLIC_ID_PATTERN = /^KM-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
 const MAX_MESSAGE_LENGTH = 1000;
-const MESSAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const MESSAGE_EXPIRY_CHECK_MS = 5 * 60 * 1000;
+const MAX_AUDIO_MS = 30000;
+const MAX_AUDIO_BYTES = 524272;
+const SYNC_INTERVAL_MS = 30 * 1000;
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const AVATAR_OPTIONS = [
   { id: "fox", name: "Raposa", glyph: "🦊" },
@@ -26,10 +26,11 @@ const elements = {
   appScreen: document.querySelector("#app-screen"),
   authForm: document.querySelector("#auth-form"),
   authName: document.querySelector("#auth-name"),
-  authPhone: document.querySelector("#auth-phone"),
+  authEmail: document.querySelector("#auth-email"),
   authPassword: document.querySelector("#auth-password"),
   nameField: document.querySelector("#name-field"),
   authSubmit: document.querySelector("#auth-submit"),
+  authResend: document.querySelector("#auth-resend"),
   loginTab: document.querySelector("#login-tab"),
   signupTab: document.querySelector("#signup-tab"),
   authNotice: document.querySelector("#auth-notice"),
@@ -56,6 +57,8 @@ const elements = {
   characterCount: document.querySelector("#character-count"),
   emojiToggle: document.querySelector("#emoji-toggle"),
   emojiPicker: document.querySelector("#emoji-picker"),
+  audioRecord: document.querySelector("#audio-record"),
+  audioTimer: document.querySelector("#audio-timer"),
   appToast: document.querySelector("#app-toast"),
   profileOpen: document.querySelector("#profile-open"),
   profileInitial: document.querySelector("#profile-initial"),
@@ -98,10 +101,152 @@ let selectedAvatarId = AVATAR_OPTIONS[0].id;
 let profileNativeFullscreenRequested = false;
 let toastTimeout = 0;
 let pendingNotificationCount = 0;
-const handledConversationDeletes = new Set();
+let localDatabase = null;
+let syncInProgress = null;
+let audioDatabase = null;
+let audioRecorder = null;
+let audioStream = null;
+let audioTimer = null;
+let recordingStarted = 0;
+let audioObjectUrls = [];
 
 const MESSAGE_UNAVAILABLE = "[Mensagem criptografada indisponível neste dispositivo]";
 const KEY_STORAGE_PREFIX = "zaptexto.ecdh.p256.v1:";
+
+function idbRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function idbTransaction(transaction) {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => reject(transaction.error || new Error("Falha ao salvar no dispositivo."));
+    transaction.onerror = () => {};
+  });
+}
+
+async function openAudioDatabase() {
+  if (audioDatabase) return audioDatabase;
+  const request = indexedDB.open("kryptamsg_audio_cache", 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("audio", { keyPath: ["owner", "id"] });
+  audioDatabase = await idbRequest(request);
+  audioDatabase.onversionchange = () => { audioDatabase.close(); audioDatabase = null; };
+  return audioDatabase;
+}
+
+async function getAudio(id) {
+  const db = await openAudioDatabase();
+  return idbRequest(db.transaction("audio").objectStore("audio").get([currentUser.id, id]));
+}
+
+async function putAudio(id, blob, encryptedBlob = null, owner = currentUser.id) {
+  const db = await openAudioDatabase();
+  const transaction = db.transaction("audio", "readwrite");
+  const done = idbTransaction(transaction);
+  transaction.objectStore("audio").put({ owner, id, blob, encryptedBlob });
+  await done;
+}
+
+async function removeAudio(id, owner = currentUser.id) {
+  const db = await openAudioDatabase();
+  const transaction = db.transaction("audio", "readwrite");
+  const done = idbTransaction(transaction);
+  transaction.objectStore("audio").delete([owner, id]);
+  await done;
+}
+
+async function openLocalDatabase() {
+  if (localDatabase) return localDatabase;
+  const request = indexedDB.open("kryptamsg-local", 1);
+  request.onupgradeneeded = () => {
+    const db = request.result;
+    const messages = db.createObjectStore("messages", { keyPath: ["owner", "id"] });
+    messages.createIndex("conversation", ["owner", "conversation_id"]);
+    messages.createIndex("owner", "owner");
+    db.createObjectStore("conversations", { keyPath: ["owner", "id"] });
+    db.createObjectStore("ignored", { keyPath: ["owner", "id"] });
+  };
+  localDatabase = await idbRequest(request);
+  localDatabase.onversionchange = () => { localDatabase.close(); localDatabase = null; };
+  if (navigator.storage && navigator.storage.persist) {
+    await navigator.storage.persist();
+  }
+  return localDatabase;
+}
+
+async function localGet(storeName, id) {
+  const db = await openLocalDatabase();
+  return idbRequest(db.transaction(storeName).objectStore(storeName).get([currentUser.id, id]));
+}
+
+async function localMessages(conversationId) {
+  const db = await openLocalDatabase();
+  return idbRequest(db.transaction("messages").objectStore("messages")
+    .index("conversation").getAll([currentUser.id, conversationId]));
+}
+
+async function localOwnerMessages() {
+  const db = await openLocalDatabase();
+  return idbRequest(db.transaction("messages").objectStore("messages")
+    .index("owner").getAll(currentUser.id));
+}
+
+async function saveLocalMessage(message, revealConversation = false, owner = currentUser.id) {
+  const db = await openLocalDatabase();
+  const transaction = db.transaction(["messages", "ignored", "conversations"], "readwrite");
+  const done = idbTransaction(transaction);
+  const key = [owner, message.id];
+  const ignored = await idbRequest(transaction.objectStore("ignored").get(key));
+  const store = transaction.objectStore("messages");
+  const existing = await idbRequest(store.get(key));
+  if (!ignored && !existing) {
+    store.put({ ...message, owner });
+    if (revealConversation) {
+      transaction.objectStore("conversations").put({ owner, id: message.conversation_id, hidden: false });
+    }
+  }
+  await done;
+  return !ignored && !existing;
+}
+
+async function updateLocalMessage(message) {
+  const db = await openLocalDatabase();
+  const transaction = db.transaction("messages", "readwrite");
+  const done = idbTransaction(transaction);
+  const store = transaction.objectStore("messages");
+  const existing = await idbRequest(store.get([currentUser.id, message.id]));
+  if (existing) {
+    store.put({ ...message, owner: currentUser.id });
+  }
+  await done;
+}
+
+async function hideLocalConversation(conversationId) {
+  const db = await openLocalDatabase();
+  const transaction = db.transaction(["messages", "ignored", "conversations"], "readwrite");
+  const done = idbTransaction(transaction);
+  const owner = currentUser.id;
+  const store = transaction.objectStore("messages");
+  const messages = await idbRequest(store.index("conversation").getAll([owner, conversationId]));
+  for (const message of messages) {
+    transaction.objectStore("ignored").put({ owner, id: message.id });
+    store.delete([owner, message.id]);
+  }
+  transaction.objectStore("conversations").put({ owner, id: conversationId, hidden: true });
+  await done;
+}
+
+async function removeLocalMessage(id) {
+  const db = await openLocalDatabase();
+  const transaction = db.transaction(["messages", "ignored"], "readwrite");
+  const done = idbTransaction(transaction);
+  transaction.objectStore("ignored").put({ owner: currentUser.id, id });
+  transaction.objectStore("messages").delete([currentUser.id, id]);
+  await done;
+}
 
 function setNotice(element, message, isError = false) {
   element.textContent = message;
@@ -221,31 +366,12 @@ function createPresenceStatus(userId) {
   return status;
 }
 
-function normalizePhone(value) {
-  const digits = String(value).replace(/\D/g, "");
-  let phone;
-
-  if (digits.length === 10 || digits.length === 11) {
-    phone = `55${digits}`;
-  } else if (PHONE_PATTERN.test(digits)) {
-    phone = digits;
-  } else {
-    throw new Error("Informe um telefone brasileiro válido com DDD.");
-  }
-
-  return phone;
-}
-
 function normalizePublicId(value) {
   const publicId = String(value).trim().toUpperCase();
   if (!PUBLIC_ID_PATTERN.test(publicId)) {
     throw new Error("Informe um ID público no formato KM-ABC234.");
   }
   return publicId;
-}
-
-function phoneToEmail(phone) {
-  return `${phone}@zaptexto.local`;
 }
 
 function initials(name) {
@@ -575,6 +701,7 @@ function showAuthentication() {
 function setAuthMode(mode) {
   authMode = mode;
   const isSignup = mode === "signup";
+  elements.authResend.classList.add("is-hidden");
   elements.nameField.classList.toggle("is-hidden", !isSignup);
   elements.authName.required = isSignup;
   elements.authPassword.autocomplete = isSignup ? "new-password" : "current-password";
@@ -584,6 +711,15 @@ function setAuthMode(mode) {
   elements.loginTab.setAttribute("aria-selected", String(!isSignup));
   elements.signupTab.setAttribute("aria-selected", String(isSignup));
   setNotice(elements.authNotice, "");
+}
+
+function setAuthBusy(isBusy) {
+  [
+    elements.authSubmit,
+    elements.authResend,
+    elements.loginTab,
+    elements.signupTab,
+  ].forEach((button) => { button.disabled = isBusy; });
 }
 
 function setProfilePresentation(profile) {
@@ -614,6 +750,7 @@ async function loadProfile() {
 
 async function enterAuthenticatedApp() {
   await loadProfile();
+  await openLocalDatabase();
   showAuthenticatedApp();
   keyRecoveryWarning = "";
   keyRecoveryWarningIsError = false;
@@ -626,6 +763,7 @@ async function enterAuthenticatedApp() {
   }
   startPresence();
   startMessageEvents();
+  await syncMailbox();
   await loadConversations();
   refreshSidebarNotice();
 }
@@ -713,23 +851,30 @@ async function getConversationContact(conversationId) {
 
 async function loadConversations() {
   setNotice(elements.sidebarNotice, "");
-  const { data: conversations, error } = await supabaseClient
-    .from("conversations")
-    .select("id, user1_id, user2_id, created_at")
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    setNotice(elements.sidebarNotice, error.message, true);
-    return;
+  const conversations = [];
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await supabaseClient
+      .from("conversations")
+      .select("id, user1_id, user2_id, created_at")
+      .order("created_at", { ascending: false })
+      .order("id")
+      .range(offset, offset + 499);
+    if (error) {
+      setNotice(elements.sidebarNotice, error.message, true);
+      return;
+    }
+    conversations.push(...data);
+    if (data.length < 500) break;
   }
 
   try {
-    const items = await Promise.all(
+    const items = (await Promise.all(
       conversations.map(async (conversation) => ({
         conversation,
         contact: await getConversationContact(conversation.id),
+        local: await localGet("conversations", conversation.id),
       })),
-    );
+    )).filter((item) => !item.local || !item.local.hidden);
     elements.conversationList.replaceChildren(
       ...items.map(({ conversation, contact }) => makeConversationItem(conversation, contact)),
     );
@@ -737,31 +882,6 @@ async function loadConversations() {
     refreshSidebarNotice();
   } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Erro ao carregar conversas.", true);
-  }
-}
-
-function isMessageExpired(message, now = Date.now()) {
-  const createdAt = message && typeof message.created_at === "string"
-    ? Date.parse(message.created_at)
-    : NaN;
-  return !Number.isFinite(createdAt) || createdAt < now - MESSAGE_RETENTION_MS;
-}
-
-function pruneExpiredMessages(now = Date.now()) {
-  let removedMessages = false;
-  for (const [messageId, message] of messageById) {
-    if (isMessageExpired(message, now)) {
-      messageById.delete(messageId);
-      messageStatusById.delete(messageId);
-      removedMessages = true;
-    }
-  }
-  return removedMessages;
-}
-
-function refreshMessageExpiration() {
-  if (pruneExpiredMessages()) {
-    renderMessages();
   }
 }
 
@@ -775,7 +895,7 @@ function messageDeliveryInfo(message) {
   if (message.delivered_at) {
     return { state: "delivered", label: "Entregue ao destinatário" };
   }
-  return { state: "sent", label: "Salva no servidor; aguardando visualização" };
+  return { state: "sent", label: "Aguardando entrega ao destinatário" };
 }
 
 function createMessageActions(message) {
@@ -805,13 +925,20 @@ function createMessageActions(message) {
     void deleteMessage(message.id);
   });
 
-  menu.append(copyButton, deleteButton);
+  if (message.msg_type !== "audio") menu.append(copyButton);
+  menu.append(deleteButton);
   actions.append(summary, menu);
   return actions;
 }
 
+function clearAudioPlayers() {
+  elements.messageList.querySelectorAll("audio").forEach((audio) => audio.pause());
+  for (const url of audioObjectUrls) URL.revokeObjectURL(url);
+  audioObjectUrls = [];
+}
+
 function renderMessages() {
-  pruneExpiredMessages();
+  clearAudioPlayers();
   const messages = Array.from(messageById.values()).sort(
     (first, second) => new Date(first.created_at) - new Date(second.created_at),
   );
@@ -825,9 +952,43 @@ function renderMessages() {
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
 
-    const body = document.createElement("p");
-    body.className = "message-body";
-    body.textContent = message.plaintext;
+    let body;
+    if (message.msg_type === "audio" && message.audioBlob) {
+      body = document.createElement("div");
+      body.className = "voice-player";
+      const audio = document.createElement("audio");
+      const url = URL.createObjectURL(message.audioBlob);
+      audioObjectUrls.push(url);
+      audio.src = url;
+      const play = document.createElement("button");
+      play.type = "button";
+      play.textContent = "▶";
+      play.setAttribute("aria-label", "Reproduzir áudio");
+      const progress = document.createElement("input");
+      progress.type = "range";
+      progress.min = "0";
+      progress.max = String(message.audio_duration_sec);
+      progress.step = "0.1";
+      progress.value = "0";
+      progress.setAttribute("aria-label", "Progresso do áudio");
+      const duration = document.createElement("span");
+      duration.textContent = formatAudioTime(message.audio_duration_sec);
+      play.addEventListener("click", () => {
+        if (audio.paused) {
+          audio.play().catch((error) => setNotice(elements.sidebarNotice, error.message || "Não foi possível reproduzir o áudio.", true));
+        } else audio.pause();
+      });
+      audio.addEventListener("play", () => { play.textContent = "❚❚"; play.setAttribute("aria-label", "Pausar áudio"); });
+      audio.addEventListener("pause", () => { play.textContent = "▶"; play.setAttribute("aria-label", "Reproduzir áudio"); });
+      audio.addEventListener("timeupdate", () => { progress.value = String(audio.currentTime); });
+      audio.addEventListener("error", () => setNotice(elements.sidebarNotice, "Este dispositivo não conseguiu reproduzir o áudio.", true));
+      progress.addEventListener("input", () => { audio.currentTime = Number(progress.value); });
+      body.append(audio, play, progress, duration);
+    } else {
+      body = document.createElement("p");
+      body.className = "message-body";
+      body.textContent = message.msg_type === "audio" ? "[Áudio indisponível neste dispositivo]" : message.plaintext;
+    }
 
     const time = document.createElement("time");
     time.className = "message-time";
@@ -850,10 +1011,8 @@ function renderMessages() {
         indicator.append(dot);
       }
       footer.append(indicator);
-      if (!message.pending) {
-        footer.append(createMessageActions(message));
-      }
     }
+    footer.append(createMessageActions(message));
 
     bubble.append(body, footer);
     row.append(bubble);
@@ -863,41 +1022,9 @@ function renderMessages() {
   elements.messageList.scrollTop = elements.messageList.scrollHeight;
 }
 
-function updateMessageStatus(message) {
-  if (
-    !message
-    || !message.id
-    || message.conversation_id !== activeConversationId
-    || isMessageExpired(message)
-  ) {
-    return;
-  }
-  const status = {
-    delivered_at: message.delivered_at,
-    read_at: message.read_at,
-  };
-  messageStatusById.set(message.id, status);
-  const existing = messageById.get(message.id);
-  if (existing) {
-    messageById.set(message.id, { ...existing, ...status });
-    renderMessages();
-  }
-}
-
-function handleMessageDeleted(message) {
-  if (!message || !message.id) {
-    return;
-  }
-  const wasVisible = messageById.delete(message.id);
-  messageStatusById.delete(message.id);
-  if (wasVisible) {
-    renderMessages();
-  }
-}
-
 async function copyMessageText(messageId) {
   const message = messageById.get(messageId);
-  if (!message || message.pending) {
+  if (!message) {
     return;
   }
   try {
@@ -913,26 +1040,38 @@ async function copyMessageText(messageId) {
 
 async function deleteMessage(messageId) {
   const message = messageById.get(messageId);
-  if (!message || message.pending || message.sender_id !== currentUser.id) {
+  if (!message) {
     return;
   }
-
-  const { data, error } = await supabaseClient
-    .from("messages")
-    .delete()
-    .eq("id", messageId)
-    .select("id")
-    .maybeSingle();
-  if (error) {
+  if (message.pending) {
+    setNotice(elements.sidebarNotice, "Aguarde a sincronização da mensagem antes de apagá-la para ambos.", true);
+    return;
+  }
+  try {
+    const local = await localGet("messages", messageId);
+    if (!local) throw new Error("Mensagem não encontrada neste dispositivo.");
+    local.deleting = true;
+    await updateLocalMessage(local);
+    await finishMessageDeletion(local);
+  } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Não foi possível apagar a mensagem.", true);
-    return;
   }
-  if (!data) {
-    setNotice(elements.sidebarNotice, "A mensagem não existe ou não pode ser apagada.", true);
-    return;
+}
+
+async function finishMessageDeletion(message) {
+  const { error } = await supabaseClient.rpc("send_message_event", {
+    conversation_uuid: message.conversation_id, message_uuid: message.id, event_kind: "delete",
+  });
+  if (error) throw error;
+  if (message.msg_type === "audio") {
+    const path = `${message.conversation_id}/${message.id}`;
+    const removal = await supabaseClient.storage.from("voice-messages").remove([path]);
+    if (removal.error) throw removal.error;
+    await removeAudio(message.id);
   }
-  messageById.delete(messageId);
-  messageStatusById.delete(messageId);
+  await removeLocalMessage(message.id);
+  messageById.delete(message.id);
+  messageStatusById.delete(message.id);
   renderMessages();
 }
 
@@ -941,11 +1080,17 @@ async function addEncryptedMessage(message, encryptionKey, conversationId) {
     !message
     || message.conversation_id !== activeConversationId
     || !message.id
-    || isMessageExpired(message)
   ) {
     return;
   }
   let plaintext = MESSAGE_UNAVAILABLE;
+  if (message.msg_type === "audio") {
+    const cached = await getAudio(message.id);
+    if (conversationId !== activeConversationId) return;
+    messageById.set(message.id, { ...message, audioBlob: cached && cached.blob });
+    renderMessages();
+    return;
+  }
   if (message.iv && encryptionKey) {
     try {
       plaintext = await decryptMessage(message, encryptionKey, conversationId);
@@ -953,7 +1098,7 @@ async function addEncryptedMessage(message, encryptionKey, conversationId) {
       plaintext = MESSAGE_UNAVAILABLE;
     }
   }
-  if (conversationId !== activeConversationId || isMessageExpired(message)) {
+  if (conversationId !== activeConversationId) {
     return;
   }
   const status = messageStatusById.get(message.id);
@@ -976,32 +1121,16 @@ function isActiveConversationVisible(conversationId) {
     && document.querySelector(".app-shell").classList.contains("chat-open");
 }
 
-async function markMessagesDelivered(conversationId) {
-  if (!currentUser || !conversationId) {
-    return;
-  }
-  try {
-    const { error } = await supabaseClient.rpc("mark_messages_delivered", {
-      conversation_uuid: conversationId,
-    });
-    if (error) {
-      throw error;
-    }
-  } catch (error) {
-    setNotice(elements.sidebarNotice, error.message || "Não foi possível confirmar a entrega.", true);
-  }
-}
-
 async function markMessagesRead(conversationId) {
-  if (!currentUser || !conversationId) {
-    return;
-  }
   try {
-    const { error } = await supabaseClient.rpc("mark_messages_read", {
-      conversation_uuid: conversationId,
-    });
-    if (error) {
-      throw error;
+    for (const message of await localMessages(conversationId)) {
+      if (message.sender_id === currentUser.id || message.read_at) continue;
+      const { error } = await supabaseClient.rpc("send_message_event", {
+        conversation_uuid: conversationId, message_uuid: message.id, event_kind: "read",
+      });
+      if (error) throw error;
+      message.read_at = new Date().toISOString();
+      await updateLocalMessage(message);
     }
   } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Não foi possível confirmar a leitura.", true);
@@ -1030,33 +1159,10 @@ function notifyIncomingMessage() {
   }
 }
 
-function handleIncomingMessageRealtime(message) {
-  if (!currentUser || !message || message.sender_id === currentUser.id || !message.conversation_id) {
-    return;
-  }
-  const conversationIsVisible = isActiveConversationVisible(message.conversation_id);
-  if (conversationIsVisible) {
-    void markMessagesRead(message.conversation_id);
-  } else {
-    void markMessagesDelivered(message.conversation_id);
-  }
-  if (!conversationIsVisible) {
-    notifyIncomingMessage();
-  }
-}
-
 async function handleConversationDeleted(conversationId) {
-  if (!conversationId || handledConversationDeletes.has(conversationId)) {
-    return;
-  }
-  const conversationItem = Array.from(elements.conversationList.children)
-    .find((item) => item.dataset.conversationId === conversationId);
   const wasActive = activeConversationId === conversationId;
-  if (!wasActive && !conversationItem) {
-    return;
-  }
-  handledConversationDeletes.add(conversationId);
   if (wasActive) {
+    conversationOpenSequence += 1;
     await closeRealtimeChannel();
     if (activeConversationId === conversationId) {
       activeConversationId = null;
@@ -1065,39 +1171,182 @@ async function handleConversationDeleted(conversationId) {
       activeEncryptionKey = null;
       messageById = new Map();
       messageStatusById = new Map();
+      clearAudioPlayers();
       elements.messageList.replaceChildren();
       elements.activeChat.classList.add("is-hidden");
       elements.emptyChat.classList.remove("is-hidden");
       document.querySelector(".app-shell").classList.remove("chat-open");
     }
   }
-  if (conversationItem) {
-    conversationItem.remove();
-  }
-  elements.conversationCount.textContent = String(elements.conversationList.children.length);
   await loadConversations();
-  showToast("A conversa e seu histórico foram apagados.");
+  showToast("A conversa foi apagada deste dispositivo.");
 }
 
 async function deleteConversation(conversation, contact) {
-  if (!window.confirm(`Apagar a conversa com ${contact.name}? Todas as mensagens e o histórico serão removidos para ambos.`)) {
+  if (!window.confirm(`Apagar a conversa com ${contact.name} apenas deste dispositivo?`)) {
     return;
   }
-  const { data, error } = await supabaseClient
-    .from("conversations")
-    .delete()
-    .eq("id", conversation.id)
-    .select("id")
-    .maybeSingle();
-  if (error) {
+  try {
+    if (syncInProgress) await syncInProgress;
+    const messages = await localMessages(conversation.id);
+    if (messages.some((message) => message.pending)) {
+      setNotice(elements.sidebarNotice, "Aguarde o envio das mensagens pendentes antes de apagar esta conversa.", true);
+      return;
+    }
+    for (const message of messages) {
+      if (message.msg_type === "audio") await removeAudio(message.id);
+    }
+    await hideLocalConversation(conversation.id);
+    await handleConversationDeleted(conversation.id);
+  } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Não foi possível apagar a conversa.", true);
-    return;
   }
-  if (!data) {
-    setNotice(elements.sidebarNotice, "A conversa não existe ou não pode ser apagada.", true);
-    return;
+}
+
+async function syncMailbox() {
+  if (!currentUser || !supabaseClient) return;
+  if (syncInProgress) return syncInProgress;
+  const owner = currentUser.id;
+  syncInProgress = (async () => {
+    let messagesChanged = false;
+    let events;
+    do {
+      const eventsResult = await supabaseClient.from("message_events")
+        .select("id, conversation_id, message_id, kind, created_at").order("created_at").limit(500);
+      if (eventsResult.error) throw eventsResult.error;
+      events = eventsResult.data;
+      for (const event of events) {
+        if (!currentUser || currentUser.id !== owner) return;
+        const local = await localGet("messages", event.message_id);
+        if (event.kind === "delete") {
+          if (!local || local.conversation_id === event.conversation_id) {
+            if (!local || local.msg_type === "audio") {
+              const removal = await supabaseClient.storage.from("voice-messages")
+                .remove([`${event.conversation_id}/${event.message_id}`]);
+              if (removal.error) throw removal.error;
+            }
+            await removeLocalMessage(event.message_id);
+            await removeAudio(event.message_id);
+            messagesChanged = messageById.delete(event.message_id) || messagesChanged;
+          }
+        } else if (local && local.conversation_id === event.conversation_id && local.sender_id === owner) {
+          local.pending = false;
+          if (event.kind === "delivered") local.delivered_at = event.created_at;
+          if (event.kind === "read") {
+            local.delivered_at = local.delivered_at || event.created_at;
+            local.read_at = event.created_at;
+          }
+          await updateLocalMessage(local);
+          if (messageById.has(local.id)) {
+            messageById.set(local.id, { ...messageById.get(local.id), ...local });
+            messagesChanged = true;
+          }
+        }
+        const { error } = await supabaseClient.from("message_events").delete().eq("id", event.id);
+        if (error) throw error;
+      }
+    } while (events.length === 500);
+
+    for (const message of await localOwnerMessages()) {
+      if (message.deleting) {
+        await finishMessageDeletion(message);
+        continue;
+      }
+      if (!message.pending || message.sender_id !== owner) continue;
+      const { error } = await supabaseClient.from("messages").insert({
+        id: message.id, conversation_id: message.conversation_id, sender_id: owner,
+        body: message.body, iv: message.iv, sender_saved: true,
+        ...(message.msg_type === "audio" ? {
+          msg_type: "audio", audio_path: message.audio_path, audio_duration_sec: message.audio_duration_sec,
+        } : {}),
+      });
+      if (error && error.code !== "23505") throw error;
+      if (message.msg_type === "audio") {
+        const cached = await getAudio(message.id);
+        if (!cached || !cached.encryptedBlob) throw new Error("Áudio pendente não encontrado neste dispositivo.");
+        const upload = await supabaseClient.storage.from("voice-messages")
+          .upload(message.audio_path, cached.encryptedBlob, { contentType: "application/octet-stream" });
+        if (upload.error && upload.error.statusCode !== "409" && upload.error.status !== 409) throw upload.error;
+      }
+      const latest = await localGet("messages", message.id);
+      if (latest) {
+        latest.pending = false;
+        await updateLocalMessage(latest);
+        if (messageById.has(message.id)) {
+          messageById.set(message.id, { ...messageById.get(message.id), pending: false });
+          messagesChanged = true;
+        }
+      }
+    }
+
+    let conversationsChanged = false;
+    let messages;
+    do {
+      const result = await supabaseClient.from("messages")
+        .select("id, conversation_id, sender_id, body, iv, created_at, delivered_at, read_at, sender_saved, recipient_saved, msg_type, audio_path, audio_duration_sec, audio_downloaded_at")
+        .or(`and(sender_id.eq.${owner},sender_saved.eq.false),and(sender_id.neq.${owner},recipient_saved.eq.false)`)
+        .order("created_at").limit(500);
+      if (result.error) throw result.error;
+      messages = result.data;
+      for (const message of messages) {
+        if (!currentUser || currentUser.id !== owner) return;
+        const isIncoming = message.sender_id !== owner;
+        if (isIncoming && message.msg_type === "audio") {
+          let cached = await getAudio(message.id);
+          if (!cached) {
+            const contact = await getConversationContact(message.conversation_id);
+            const key = await deriveConversationKey(parsePublicJwk(contact.public_key));
+            const metadata = JSON.parse(await decryptMessage(message, key, message.conversation_id));
+            if (!["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"].includes(metadata.mime)) {
+              throw new Error("Formato de áudio não suportado.");
+            }
+            const download = await supabaseClient.storage.from("voice-messages").download(message.audio_path);
+            if (download.error) throw download.error;
+            const bytes = await crypto.subtle.decrypt({
+              name: "AES-GCM", iv: base64ToBytes(metadata.iv),
+              additionalData: new TextEncoder().encode(message.conversation_id),
+            }, key, await download.data.arrayBuffer());
+            cached = { blob: new Blob([bytes], { type: metadata.mime }) };
+            await putAudio(message.id, cached.blob);
+          }
+          if (message.audio_path) {
+            const removal = await supabaseClient.storage.from("voice-messages").remove([message.audio_path]);
+            if (removal.error) throw removal.error;
+            const completion = await supabaseClient.rpc("complete_audio_download", { message_uuid: message.id });
+            if (completion.error) throw completion.error;
+            message.audio_downloaded_at = new Date().toISOString();
+            message.audio_path = null;
+          }
+        }
+        const inserted = await saveLocalMessage(message, isIncoming);
+        if (!inserted && message.msg_type === "audio" && await localGet("ignored", message.id)) {
+          await removeAudio(message.id);
+        }
+        const { error } = await supabaseClient.rpc("acknowledge_message", { message_uuid: message.id });
+        if (error) throw error;
+        if (inserted && isIncoming) {
+          conversationsChanged = true;
+          if (!isActiveConversationVisible(message.conversation_id)) notifyIncomingMessage();
+        }
+        if (message.conversation_id === activeConversationId && inserted) {
+          await addEncryptedMessage(message, activeEncryptionKey, activeConversationId);
+        }
+      }
+    } while (messages.length === 500);
+    if (activeConversationId && messagesChanged) renderMessages();
+    if (conversationsChanged) await loadConversations();
+    if (activeConversationId && isActiveConversationVisible(activeConversationId)) {
+      await markMessagesRead(activeConversationId);
+    }
+  })();
+  try {
+    await syncInProgress;
+  } catch (error) {
+    setNotice(elements.sidebarNotice, error.message || "Falha ao sincronizar mensagens com o dispositivo.", true);
+    throw error;
+  } finally {
+    syncInProgress = null;
   }
-  await handleConversationDeleted(conversation.id);
 }
 
 async function closeMessageEventsChannel() {
@@ -1126,36 +1375,34 @@ function startMessageEvents() {
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "messages" },
-      (payload) => handleIncomingMessageRealtime(payload.new),
+      () => { void syncMailbox().catch(() => {}); },
     )
     .on(
       "postgres_changes",
-      { event: "UPDATE", schema: "public", table: "messages" },
-      (payload) => updateMessageStatus(payload.new),
-    )
-    .on(
-      "postgres_changes",
-      { event: "DELETE", schema: "public", table: "messages" },
-      (payload) => handleMessageDeleted(payload.old),
-    )
-    .on(
-      "postgres_changes",
-      { event: "DELETE", schema: "public", table: "conversations" },
-      (payload) => void handleConversationDeleted(payload.old.id),
+      { event: "INSERT", schema: "public", table: "message_events", filter: `recipient_id=eq.${currentUser.id}` },
+      () => { void syncMailbox().catch(() => {}); },
     )
     .subscribe((status) => {
       if (messageEventsChannel !== channel) {
         return;
       }
       if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        elements.realtimeIndicator.classList.add("is-error");
+        elements.realtimeIndicator.classList.remove("is-connected");
+        elements.realtimeIndicator.setAttribute("aria-label", "Falha na conexão em tempo real");
         setNotice(elements.sidebarNotice, "Falha ao conectar às notificações em tempo real.", true);
+      } else if (status === "SUBSCRIBED") {
+        elements.realtimeIndicator.classList.add("is-connected");
+        elements.realtimeIndicator.classList.remove("is-error");
+        elements.realtimeIndicator.setAttribute("aria-label", "Conectado em tempo real");
+        void syncMailbox().catch(() => {});
       }
     });
   messageEventsChannel = channel;
 }
 
 async function openConversation(conversation, contact) {
-  refreshMessageExpiration();
+  stopAudioRecording();
   setEmojiPickerOpen(false);
   const sequence = ++conversationOpenSequence;
   const conversationId = conversation.id;
@@ -1169,11 +1416,13 @@ async function openConversation(conversation, contact) {
   activeEncryptionKey = null;
   messageById = new Map();
   messageStatusById = new Map();
+  clearAudioPlayers();
   elements.messageList.replaceChildren();
   elements.messageInput.value = "";
   elements.messageInput.disabled = true;
   elements.messageSubmit.disabled = true;
   elements.emojiToggle.disabled = true;
+  elements.audioRecord.disabled = true;
   updateCharacterCount();
   setAnimalAvatar(elements.chatAvatar, contact.avatar_id);
   elements.chatContactName.textContent = contact.name;
@@ -1184,8 +1433,10 @@ async function openConversation(conversation, contact) {
   elements.chatKeyFingerprint.textContent = "Chave indisponível";
   elements.emptyChat.classList.add("is-hidden");
   elements.activeChat.classList.remove("is-hidden");
-  elements.realtimeIndicator.classList.remove("is-connected", "is-error");
-  elements.realtimeIndicator.setAttribute("aria-label", "Conectando");
+  const connected = messageEventsChannel && messageEventsChannel.state === "joined";
+  elements.realtimeIndicator.classList.toggle("is-connected", Boolean(connected));
+  elements.realtimeIndicator.classList.remove("is-error");
+  elements.realtimeIndicator.setAttribute("aria-label", connected ? "Conectado em tempo real" : "Conectando");
   document.querySelector(".app-shell").classList.add("chat-open");
   let encryptionError = "";
   try {
@@ -1204,6 +1455,7 @@ async function openConversation(conversation, contact) {
   elements.messageInput.disabled = !activeEncryptionKey;
   elements.messageSubmit.disabled = !activeEncryptionKey;
   elements.emojiToggle.disabled = !activeEncryptionKey;
+  elements.audioRecord.disabled = !activeEncryptionKey;
   await loadConversations();
 
   if (sequence !== conversationOpenSequence) {
@@ -1211,52 +1463,10 @@ async function openConversation(conversation, contact) {
   }
   const encryptionKey = activeEncryptionKey;
   refreshSidebarNotice(encryptionError, Boolean(encryptionError));
-  realtimeChannel = supabaseClient
-    .channel(`messages:${conversationId}`)
-    .on(
-      "postgres_changes",
-      {
-        event: "INSERT",
-        schema: "public",
-        table: "messages",
-        filter: `conversation_id=eq.${conversationId}`,
-      },
-      (payload) => void addEncryptedMessage(payload.new, encryptionKey, conversationId),
-    )
-    .subscribe((status) => {
-      if (conversationId !== activeConversationId) {
-        return;
-      }
-      if (status === "SUBSCRIBED") {
-        elements.realtimeIndicator.classList.add("is-connected");
-        elements.realtimeIndicator.classList.remove("is-error");
-        elements.realtimeIndicator.setAttribute("aria-label", "Conectado em tempo real");
-      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
-        elements.realtimeIndicator.classList.add("is-error");
-        elements.realtimeIndicator.classList.remove("is-connected");
-        elements.realtimeIndicator.setAttribute("aria-label", "Falha na conexão em tempo real");
-        setNotice(elements.sidebarNotice, "Falha na conexão em tempo real. Verifique o Realtime no Supabase.", true);
-      }
-    });
-
-  const { data, error } = await supabaseClient
-    .from("messages")
-    .select("id, conversation_id, sender_id, body, iv, created_at, delivered_at, read_at")
-    .eq("conversation_id", conversationId)
-    .order("created_at", { ascending: true });
-
-  if (conversationId !== activeConversationId) {
-    return;
-  }
-  if (error) {
-    setNotice(elements.sidebarNotice, error.message, true);
-    return;
-  }
+  const data = await localMessages(conversationId);
   await Promise.all(data.map((message) => addEncryptedMessage(message, encryptionKey, conversationId)));
   if (isActiveConversationVisible(conversationId)) {
     await markMessagesRead(conversationId);
-  } else {
-    await markMessagesDelivered(conversationId);
   }
 }
 
@@ -1315,6 +1525,11 @@ async function startConversation(publicId) {
     }
   }
 
+  const db = await openLocalDatabase();
+  const transaction = db.transaction("conversations", "readwrite");
+  const done = idbTransaction(transaction);
+  transaction.objectStore("conversations").put({ owner: currentUser.id, id: conversation.id, hidden: false });
+  await done;
   await openConversation(conversation, contact);
   elements.contactPublicId.value = "";
 }
@@ -1326,11 +1541,13 @@ async function handleAuthSubmit(event) {
     return;
   }
   setNotice(elements.authNotice, "");
-  elements.authSubmit.disabled = true;
+  setAuthBusy(true);
   try {
-    const phone = normalizePhone(elements.authPhone.value);
-    const email = phoneToEmail(phone);
+    const email = elements.authEmail.value.trim();
     const password = elements.authPassword.value;
+    if (!email || !elements.authEmail.validity.valid) {
+      throw new Error("Informe um e-mail válido.");
+    }
 
     if (authMode === "signup") {
       const name = elements.authName.value.trim();
@@ -1341,23 +1558,32 @@ async function handleAuthSubmit(event) {
         email,
         password,
         options: {
-          data: { name, phone },
+          data: { name },
         },
       });
       if (error) {
         throw error;
       }
-      if (!data.session) {
-        setNotice(
-          elements.authNotice,
-          "Conta criada. Para entrar com telefone, desative a confirmação de e-mail em Authentication → Providers → Email no Supabase.",
-        );
-        return;
+      if (data.session) {
+        const { error: signOutError } = await supabaseClient.auth.signOut();
+        if (signOutError) {
+          throw new Error(`Ative a confirmação de e-mail no Supabase. Não foi possível encerrar a sessão: ${signOutError.message}`);
+        }
+        throw new Error("Ative a confirmação de e-mail no Supabase antes de permitir cadastros.");
       }
-      currentUser = data.user;
+      elements.authPassword.value = "";
+      elements.authResend.classList.remove("is-hidden");
+      setNotice(elements.authNotice, "Confira seu e-mail e clique no link de confirmação antes de entrar.");
+      return;
     } else {
       const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
       if (error) {
+        if (error.code === "email_not_confirmed") {
+          elements.authPassword.value = "";
+          elements.authResend.classList.remove("is-hidden");
+          setNotice(elements.authNotice, "Confirme seu e-mail antes de entrar.");
+          return;
+        }
         throw error;
       }
       currentUser = data.user;
@@ -1365,9 +1591,28 @@ async function handleAuthSubmit(event) {
 
     await enterAuthenticatedApp();
   } catch (error) {
-    setNotice(elements.authNotice, error.message || "Não foi possível acessar sua conta.", true);
+    const notice = elements.appScreen.classList.contains("is-hidden") ? elements.authNotice : elements.sidebarNotice;
+    setNotice(notice, error.message || "Não foi possível acessar sua conta.", true);
   } finally {
-    elements.authSubmit.disabled = false;
+    setAuthBusy(false);
+  }
+}
+
+async function resendConfirmationEmail() {
+  const email = elements.authEmail.value.trim();
+  if (!email || !elements.authEmail.validity.valid) {
+    setNotice(elements.authNotice, "Informe um e-mail válido para receber a confirmação.", true);
+    return;
+  }
+  setAuthBusy(true);
+  try {
+    const { error } = await supabaseClient.auth.resend({ type: "signup", email });
+    if (error) throw error;
+    setNotice(elements.authNotice, "Se o cadastro estiver pendente, enviaremos outro e-mail de confirmação.");
+  } catch (error) {
+    setNotice(elements.authNotice, error.message || "Não foi possível reenviar o e-mail.", true);
+  } finally {
+    setAuthBusy(false);
   }
 }
 
@@ -1403,54 +1648,29 @@ async function handleMessageSubmit(event) {
 
   elements.messageSubmit.disabled = true;
   const conversationId = activeConversationId;
-  let pendingMessageId = "";
   try {
     const encrypted = await encryptMessage(body, activeEncryptionKey, conversationId);
-    pendingMessageId = `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const pendingMessageId = crypto.randomUUID();
+    const message = {
+      id: pendingMessageId,
+      conversation_id: conversationId,
+      sender_id: currentUser.id,
+      body: encrypted.body,
+      iv: encrypted.iv,
+      created_at: new Date().toISOString(),
+      delivered_at: null,
+      read_at: null,
+      pending: true,
+    };
+    await saveLocalMessage(message);
     if (conversationId === activeConversationId) {
-      messageById.set(pendingMessageId, {
-        id: pendingMessageId,
-        conversation_id: conversationId,
-        sender_id: currentUser.id,
-        body: encrypted.body,
-        iv: encrypted.iv,
-        created_at: new Date().toISOString(),
-        delivered_at: null,
-        read_at: null,
-        pending: true,
-        plaintext: body,
-      });
-      renderMessages();
-    }
-
-    const { data, error } = await supabaseClient
-      .from("messages")
-      .insert({
-        conversation_id: conversationId,
-        sender_id: currentUser.id,
-        body: encrypted.body,
-        iv: encrypted.iv,
-      })
-      .select("id, conversation_id, sender_id, body, iv, created_at, delivered_at, read_at")
-      .single();
-
-    if (error) {
-      throw error;
-    }
-    if (conversationId === activeConversationId) {
-      messageById.delete(pendingMessageId);
-      const statusUpdate = messageStatusById.get(data.id);
-      messageById.set(data.id, { ...data, ...statusUpdate, plaintext: body });
+      messageById.set(pendingMessageId, { ...message, plaintext: body });
       renderMessages();
       elements.messageInput.value = "";
       updateCharacterCount();
-      setNotice(elements.sidebarNotice, "");
     }
+    await syncMailbox();
   } catch (error) {
-    if (pendingMessageId && conversationId === activeConversationId) {
-      messageById.delete(pendingMessageId);
-      renderMessages();
-    }
     setNotice(elements.sidebarNotice, error.message || "Não foi possível enviar a mensagem.", true);
   } finally {
     if (conversationId === activeConversationId) {
@@ -1464,6 +1684,130 @@ function updateCharacterCount() {
   const count = Array.from(elements.messageInput.value).length;
   elements.characterCount.textContent = `${count} / ${MAX_MESSAGE_LENGTH}`;
   elements.characterCount.classList.toggle("is-near-limit", count >= 900);
+}
+
+function formatAudioTime(seconds) {
+  const value = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
+}
+
+function stopAudioRecording() {
+  if (audioRecorder && audioRecorder.state !== "inactive") audioRecorder.stop();
+  if (audioStream) audioStream.getTracks().forEach((track) => track.stop());
+  audioStream = null;
+  window.clearInterval(audioTimer);
+  audioTimer = null;
+  elements.audioRecord.classList.remove("is-recording");
+  elements.audioRecord.setAttribute("aria-label", "Gravar áudio");
+  elements.audioTimer.classList.add("is-hidden");
+}
+
+async function toggleAudioRecording() {
+  if (audioRecorder) {
+    if (audioRecorder.state !== "inactive") stopAudioRecording();
+    return;
+  }
+  if (!activeEncryptionKey || !currentUser || !activeConversationId) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder !== "function") {
+    setNotice(elements.sidebarNotice, "Gravação de áudio não disponível neste navegador ou WebView.", true);
+    return;
+  }
+  if (typeof MediaRecorder.isTypeSupported !== "function") {
+    setNotice(elements.sidebarNotice, "Não é possível verificar os formatos de áudio neste navegador.", true);
+    return;
+  }
+  const mime = ["audio/webm;codecs=opus", "audio/ogg;codecs=opus", "audio/mp4"]
+    .find((type) => MediaRecorder.isTypeSupported(type));
+  if (!mime) {
+    setNotice(elements.sidebarNotice, "Nenhum formato de gravação compatível está disponível.", true);
+    return;
+  }
+  const conversationId = activeConversationId;
+  const owner = currentUser.id;
+  const key = activeEncryptionKey;
+  elements.audioRecord.disabled = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
+    if (!currentUser || currentUser.id !== owner || activeConversationId !== conversationId) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    audioStream = stream;
+    const recorder = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 16000 });
+    audioRecorder = recorder;
+    const chunks = [];
+    let failed = false;
+    recorder.addEventListener("dataavailable", (event) => { if (event.data.size) chunks.push(event.data); });
+    recorder.addEventListener("error", (event) => {
+      failed = true;
+      setNotice(elements.sidebarNotice, event.error?.message || "Falha na gravação de áudio.", true);
+      stopAudioRecording();
+    });
+    recorder.addEventListener("stop", () => {
+      const elapsed = performance.now() - recordingStarted;
+      stopAudioRecording();
+      audioRecorder = null;
+      if (failed || !currentUser || currentUser.id !== owner || activeConversationId !== conversationId) return;
+      if (elapsed > MAX_AUDIO_MS || !chunks.length) {
+        setNotice(elements.sidebarNotice, "A gravação ultrapassou 30 segundos ou está vazia; grave novamente.", true);
+        return;
+      }
+      void sendRecordedAudio(new Blob(chunks, { type: mime }), Math.max(1, Math.ceil(elapsed / 1000)), conversationId, key, owner)
+        .catch((error) => setNotice(elements.sidebarNotice, error.message || "Não foi possível enviar o áudio.", true));
+    }, { once: true });
+    recordingStarted = performance.now();
+    recorder.start();
+    elements.audioRecord.classList.add("is-recording");
+    elements.audioRecord.setAttribute("aria-label", "Parar e enviar áudio");
+    elements.audioTimer.classList.remove("is-hidden");
+    elements.audioTimer.textContent = "0:00";
+    audioTimer = window.setInterval(() => {
+      const elapsed = performance.now() - recordingStarted;
+      elements.audioTimer.textContent = formatAudioTime(Math.min(30, elapsed / 1000));
+      if (elapsed >= MAX_AUDIO_MS - 250) stopAudioRecording();
+    }, 100);
+  } catch (error) {
+    if (audioStream) audioStream.getTracks().forEach((track) => track.stop());
+    audioStream = null;
+    audioRecorder = null;
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível acessar o microfone.", true);
+  } finally {
+    elements.audioRecord.disabled = !activeEncryptionKey;
+  }
+}
+
+async function sendRecordedAudio(blob, duration, conversationId, key, owner) {
+  if (!blob.size || blob.size > MAX_AUDIO_BYTES) throw new Error("O áudio está vazio ou excede o tamanho permitido.");
+  const audioIv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt({
+    name: "AES-GCM", iv: audioIv, additionalData: new TextEncoder().encode(conversationId),
+  }, key, await blob.arrayBuffer());
+  const metadata = await encryptMessage(JSON.stringify({ mime: blob.type, iv: bytesToBase64(audioIv) }), key, conversationId);
+  if (!currentUser || currentUser.id !== owner) throw new Error("A conta mudou durante a gravação.");
+  const id = crypto.randomUUID();
+  const message = {
+    id, conversation_id: conversationId, sender_id: owner, ...metadata,
+    msg_type: "audio", audio_path: `${conversationId}/${id}`, audio_duration_sec: duration,
+    created_at: new Date().toISOString(), delivered_at: null, read_at: null, pending: true,
+  };
+  await putAudio(id, blob, new Blob([encrypted], { type: "application/octet-stream" }), owner);
+  try {
+    if (!currentUser || currentUser.id !== owner) throw new Error("A conta mudou durante a gravação.");
+    if (!await saveLocalMessage(message, false, owner)) throw new Error("Não foi possível salvar o áudio.");
+  } catch (error) {
+    try {
+      await removeAudio(id, owner);
+    } catch (cleanupError) {
+      throw new Error(`${error.message} Não foi possível remover a cópia local: ${cleanupError.message}`);
+    }
+    throw error;
+  }
+  if (!currentUser || currentUser.id !== owner) return;
+  if (conversationId === activeConversationId) {
+    messageById.set(id, { ...message, audioBlob: blob });
+    renderMessages();
+  }
+  await syncMailbox();
 }
 
 function setEmojiPickerOpen(isOpen) {
@@ -1586,6 +1930,15 @@ async function handleCopyPublicId() {
 }
 
 async function handleSignOut() {
+  stopAudioRecording();
+  if (syncInProgress) {
+    try {
+      await syncInProgress;
+    } catch (error) {
+      setNotice(elements.profileNotice, error.message || "Não foi possível concluir a sincronização.", true);
+      return;
+    }
+  }
   const presenceStopError = await stopPresence();
   const { error } = await supabaseClient.auth.signOut();
   if (error) {
@@ -1609,15 +1962,16 @@ async function handleSignOut() {
   presenceNotice = "";
   onlineUserIds.clear();
   pendingNotificationCount = 0;
-  handledConversationDeletes.clear();
   refreshPresenceIndicators();
   elements.chatKeyFingerprint.textContent = "Chave indisponível";
   elements.messageInput.disabled = false;
   elements.messageSubmit.disabled = false;
   elements.emojiToggle.disabled = false;
+  elements.audioRecord.disabled = true;
   setEmojiPickerOpen(false);
   elements.appToast.classList.remove("is-visible");
   elements.conversationList.replaceChildren();
+  clearAudioPlayers();
   elements.messageList.replaceChildren();
   elements.conversationCount.textContent = "0";
   elements.authForm.reset();
@@ -1635,6 +1989,8 @@ function configureEvents() {
   elements.loginTab.addEventListener("click", () => setAuthMode("login"));
   elements.signupTab.addEventListener("click", () => setAuthMode("signup"));
   elements.authForm.addEventListener("submit", (event) => void handleAuthSubmit(event));
+  elements.authResend.addEventListener("click", () => void resendConfirmationEmail());
+  elements.audioRecord.addEventListener("click", () => void toggleAudioRecording());
   elements.searchForm.addEventListener("submit", (event) => void handleSearch(event));
   elements.messageForm.addEventListener("submit", (event) => void handleMessageSubmit(event));
   elements.messageInput.addEventListener("input", updateCharacterCount);
@@ -1680,16 +2036,27 @@ function configureEvents() {
     }
   });
   elements.chatBack.addEventListener("click", () => {
+    stopAudioRecording();
+    elements.messageList.querySelectorAll("audio").forEach((audio) => audio.pause());
     setEmojiPickerOpen(false);
     document.querySelector(".app-shell").classList.remove("chat-open");
   });
   window.addEventListener("pagehide", () => {
+    stopAudioRecording();
     void stopPresence();
     void closeMessageEventsChannel();
   });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted && currentUser) {
+      startPresence();
+      startMessageEvents();
+      void syncMailbox().catch(() => {});
+    }
+  });
   document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") stopAudioRecording();
     if (document.visibilityState === "visible") {
-      refreshMessageExpiration();
+      void syncMailbox().catch(() => {});
       if (pendingNotificationCount > 0) {
         const count = pendingNotificationCount;
         pendingNotificationCount = 0;
@@ -1700,8 +2067,8 @@ function configureEvents() {
       }
     }
   });
-  window.setInterval(refreshMessageExpiration, MESSAGE_EXPIRY_CHECK_MS);
-  refreshMessageExpiration();
+  window.addEventListener("online", () => { void syncMailbox().catch(() => {}); });
+  window.setInterval(() => { void syncMailbox().catch(() => {}); }, SYNC_INTERVAL_MS);
 }
 
 async function initialize() {

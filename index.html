@@ -27,15 +27,15 @@
             <input id="auth-name" name="name" type="text" autocomplete="name" maxlength="60" placeholder="Como podemos chamar você?">
           </label>
           <label class="field">
-            <span>Telefone</span>
-            <input id="auth-phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="(11) 91234-5678" required>
-            <small>Use um número do Brasil; o DDI 55 será adicionado se necessário.</small>
+            <span>E-mail</span>
+            <input id="auth-email" name="email" type="email" inputmode="email" autocomplete="email" maxlength="254" placeholder="voce@exemplo.com" required>
           </label>
           <label class="field">
             <span>Senha</span>
             <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="6" required>
           </label>
           <button id="auth-submit" class="button button-primary button-wide" type="submit">Entrar</button>
+          <button id="auth-resend" class="button button-quiet button-wide is-hidden" type="button">Reenviar e-mail de confirmação</button>
         </form>
         <p id="auth-notice" class="notice" role="status" aria-live="polite"></p>
       </section>
@@ -91,7 +91,7 @@
             </div>
             <h1>Privacidade em cada mensagem.</h1>
             <p>Busque um contato pelo ID público e comece uma conversa criptografada.</p>
-            <span class="text-only-note">Somente texto · até 1000 caracteres</span>
+            <span class="text-only-note">Texto de até 1000 caracteres · áudio de até 30 segundos</span>
           </div>
 
           <div id="active-chat" class="active-chat is-hidden">
@@ -112,7 +112,7 @@
                   </span>
                 </div>
                 <p id="chat-contact-phone" class="public-id-badge"></p>
-                <span class="message-retention-note">Mensagens expiram em 7 dias</span>
+                <span class="message-retention-note">Histórico salvo neste dispositivo</span>
               </div>
               <details class="security-details">
                 <summary class="security-badge">
@@ -144,6 +144,13 @@
                     <path d="M8.5 14.2s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"></path>
                   </svg>
                 </button>
+                <button id="audio-record" class="emoji-toggle audio-record" type="button" aria-label="Gravar áudio" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <rect x="9" y="3" width="6" height="12" rx="3"></rect>
+                    <path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"></path>
+                  </svg>
+                </button>
+                <span id="audio-timer" class="audio-timer is-hidden" role="status">0:00</span>
               </div>
               <div id="emoji-picker" class="emoji-picker is-hidden" role="group" aria-label="Selecionar emoji"></div>
               <div class="composer-footer">
@@ -185,7 +192,7 @@
               <p id="profile-display-phone" class="public-id-badge"></p>
               <button id="profile-copy-id" class="copy-id-button" type="button">Copiar ID</button>
             </div>
-            <p class="profile-privacy-note">Telefone oculto por privacidade</p>
+            <p class="profile-privacy-note">E-mail oculto por privacidade</p>
           </div>
         </div>
         <form id="profile-form" class="form-stack profile-form">
@@ -197,7 +204,6 @@
             <span>Nome</span>
             <input id="profile-name" type="text" maxlength="60" required autocomplete="name">
           </label>
-          <input id="profile-phone" type="hidden" autocomplete="off">
           <button class="button button-primary button-wide" type="submit">Salvar alterações</button>
         </form>
         <p id="profile-notice" class="notice" role="status" aria-live="polite"></p>
