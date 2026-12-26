@@ -117,6 +117,64 @@ create table if not exists public.conversations (
   constraint conversations_unique_pair unique (user1_id, user2_id)
 );
 
+create table if not exists public.blocked_users (
+  blocker_id uuid not null references auth.users (id) on delete cascade,
+  blocked_id uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (blocker_id, blocked_id),
+  check (blocker_id <> blocked_id)
+);
+
+alter table public.blocked_users enable row level security;
+revoke all on public.blocked_users from public, anon, authenticated;
+grant select, insert, delete on public.blocked_users to authenticated;
+
+drop policy if exists "Users manage their own blocks" on public.blocked_users;
+create policy "Users manage their own blocks" on public.blocked_users
+  for all to authenticated
+  using (blocker_id = (select auth.uid()))
+  with check (blocker_id = (select auth.uid()));
+
+create or replace function public.get_conversation_block_status(conversation_uuid uuid)
+returns table (blocked_by_me boolean, blocked_by_contact boolean)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  other_user uuid;
+begin
+  select case when c.user1_id = auth.uid() then c.user2_id else c.user1_id end
+  into other_user
+  from public.conversations c
+  where c.id = conversation_uuid
+    and (c.user1_id = auth.uid() or c.user2_id = auth.uid());
+  if auth.uid() is null or other_user is null then
+    raise exception 'Conversa não encontrada ou acesso não permitido.';
+  end if;
+  return query select
+    exists (select 1 from public.blocked_users b where b.blocker_id = auth.uid() and b.blocked_id = other_user),
+    exists (select 1 from public.blocked_users b where b.blocker_id = other_user and b.blocked_id = auth.uid());
+end;
+$$;
+
+create or replace function public.list_blocked_contacts()
+returns table (id uuid, name text, public_id text, avatar_id text)
+language sql
+security definer
+set search_path = ''
+as $$
+  select p.id, p.name, p.public_id, p.avatar_id
+  from public.blocked_users b join public.profiles p on p.id = b.blocked_id
+  where b.blocker_id = auth.uid()
+  order by p.name, p.id;
+$$;
+
+revoke all on function public.get_conversation_block_status(uuid) from public, anon;
+revoke all on function public.list_blocked_contacts() from public, anon;
+grant execute on function public.get_conversation_block_status(uuid) to authenticated;
+grant execute on function public.list_blocked_contacts() to authenticated;
+
 create table if not exists public.messages (
   id uuid primary key default gen_random_uuid(),
   conversation_id uuid not null references public.conversations (id) on delete cascade,
@@ -127,6 +185,39 @@ create table if not exists public.messages (
   read_at timestamptz,
   created_at timestamptz not null default now()
 );
+
+alter table public.conversations
+  add column if not exists last_message_at timestamptz;
+
+update public.conversations c
+set last_message_at = greatest(c.last_message_at, latest.created_at)
+from (
+  select conversation_id, max(created_at) as created_at
+  from public.messages
+  group by conversation_id
+) latest
+where c.id = latest.conversation_id
+  and (c.last_message_at is null or latest.created_at > c.last_message_at);
+
+create or replace function public.update_conversation_last_message()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  update public.conversations
+  set last_message_at = greatest(last_message_at, new.created_at)
+  where id = new.conversation_id;
+  return new;
+end;
+$$;
+
+revoke all on function public.update_conversation_last_message() from public, anon, authenticated;
+drop trigger if exists update_conversation_last_message on public.messages;
+create trigger update_conversation_last_message
+  after insert on public.messages
+  for each row execute function public.update_conversation_last_message();
 
 alter table public.conversations replica identity full;
 alter table public.messages replica identity full;
@@ -330,6 +421,10 @@ create policy "Participants can send text messages"
     and iv is not null
     and body ~ '^[A-Za-z0-9+/]+={0,2}$'
     and (msg_type = 'text' or (msg_type = 'audio' and audio_path = conversation_id::text || '/' || id::text))
+    and exists (
+      select 1 from public.get_conversation_block_status(messages.conversation_id) s
+      where not s.blocked_by_me and not s.blocked_by_contact
+    )
     and exists (
       select 1
       from public.conversations c

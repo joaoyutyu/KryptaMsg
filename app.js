@@ -49,6 +49,8 @@ const elements = {
   chatContactPublicId: document.querySelector("#chat-contact-phone"),
   chatPresence: document.querySelector("#chat-presence"),
   chatKeyFingerprint: document.querySelector("#chat-key-fingerprint"),
+  chatBlockToggle: document.querySelector("#chat-block-toggle"),
+  chatBlockNotice: document.querySelector("#chat-block-notice"),
   realtimeIndicator: document.querySelector("#realtime-indicator"),
   messageList: document.querySelector("#message-list"),
   messageForm: document.querySelector("#message-form"),
@@ -75,6 +77,7 @@ const elements = {
   profileName: document.querySelector("#profile-name"),
   profileAvatarPicker: document.querySelector("#profile-avatar-picker"),
   profileNotice: document.querySelector("#profile-notice"),
+  blockedList: document.querySelector("#blocked-list"),
   signOut: document.querySelector("#sign-out"),
 };
 
@@ -87,6 +90,7 @@ let activeConversationId = null;
 let activeConversation = null;
 let activeContact = null;
 let activeEncryptionKey = null;
+let activeBlockStatus = null;
 let realtimeChannel = null;
 let messageEventsChannel = null;
 let presenceChannel = null;
@@ -768,7 +772,7 @@ async function enterAuthenticatedApp() {
   refreshSidebarNotice();
 }
 
-function makeConversationItem(conversation, contact) {
+function makeConversationItem(conversation, contact, unreadCount) {
   const item = document.createElement("div");
   item.className = "conversation-item";
   item.dataset.conversationId = conversation.id;
@@ -811,6 +815,13 @@ function makeConversationItem(conversation, contact) {
   heading.append(name, createPresenceStatus(contact.id));
   details.append(heading, publicId);
   openButton.append(avatarWrap, details);
+  if (unreadCount) {
+    const unreadBadge = document.createElement("span");
+    unreadBadge.className = "conversation-unread";
+    unreadBadge.textContent = unreadCount > 99 ? "99+" : String(unreadCount);
+    unreadBadge.setAttribute("aria-label", `${unreadCount} mensagens não lidas`);
+    openButton.append(unreadBadge);
+  }
   openButton.addEventListener("click", () => {
     void openConversation(conversation, contact);
   });
@@ -849,13 +860,109 @@ async function getConversationContact(conversationId) {
   return data[0];
 }
 
+function updateChatControls() {
+  const unavailable = !activeEncryptionKey || !activeBlockStatus
+    || activeBlockStatus.blocked_by_me || activeBlockStatus.blocked_by_contact;
+  elements.messageInput.disabled = unavailable;
+  elements.messageSubmit.disabled = unavailable;
+  elements.emojiToggle.disabled = unavailable;
+  elements.audioRecord.disabled = unavailable;
+}
+
+async function getBlockStatus(conversationId) {
+  const { data, error } = await supabaseClient.rpc("get_conversation_block_status", {
+    conversation_uuid: conversationId,
+  });
+  if (error) throw error;
+  if (!data || data.length !== 1) throw new Error("Não foi possível verificar o bloqueio desta conversa.");
+  return data[0];
+}
+
+async function refreshBlockStatus(conversationId) {
+  const status = await getBlockStatus(conversationId);
+  if (conversationId !== activeConversationId) return status;
+  activeBlockStatus = status;
+  elements.chatBlockToggle.disabled = false;
+  elements.chatBlockToggle.textContent = status.blocked_by_me ? "Desbloquear" : "Bloquear";
+  const blocked = status.blocked_by_me || status.blocked_by_contact;
+  elements.chatBlockNotice.textContent = blocked ? "Envio indisponível: esta conversa está bloqueada." : "";
+  elements.chatBlockNotice.classList.toggle("is-hidden", !blocked);
+  if (blocked && audioRecorder) stopAudioRecording();
+  updateChatControls();
+  return status;
+}
+
+async function loadBlockedContacts() {
+  const owner = currentUser.id;
+  const { data, error } = await supabaseClient.rpc("list_blocked_contacts");
+  if (error) throw error;
+  if (!currentUser || currentUser.id !== owner) return;
+  if (!data.length) {
+    const empty = document.createElement("p");
+    empty.className = "blocked-contact";
+    empty.textContent = "Nenhum contato bloqueado.";
+    elements.blockedList.replaceChildren(empty);
+    return;
+  }
+  elements.blockedList.replaceChildren(...data.map((contact) => {
+    const row = document.createElement("div");
+    row.className = "blocked-contact";
+    const label = document.createElement("span");
+    label.textContent = `${contact.name} · ${contact.public_id}`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "blocked-unblock";
+    button.textContent = "Desbloquear";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await setContactBlocked(contact.id, false);
+        await loadBlockedContacts();
+      } catch (error) {
+        setNotice(elements.profileNotice, error.message || "Não foi possível desbloquear o contato.", true);
+        button.disabled = false;
+      }
+    });
+    row.append(label, button);
+    return row;
+  }));
+}
+
+async function setContactBlocked(contactId, blocked) {
+  const owner = currentUser.id;
+  const query = supabaseClient.from("blocked_users");
+  const result = blocked
+    ? await query.insert({ blocker_id: owner, blocked_id: contactId })
+    : await query.delete().eq("blocker_id", owner).eq("blocked_id", contactId);
+  if (result.error && !(blocked && result.error.code === "23505")) throw result.error;
+  if (currentUser && currentUser.id === owner && activeContact && activeContact.id === contactId) {
+    await refreshBlockStatus(activeConversationId);
+  }
+  if (!blocked && currentUser && currentUser.id === owner) {
+    void syncMailbox().catch(() => {});
+  }
+}
+
+async function toggleContactBlock() {
+  if (!activeContact || !activeBlockStatus) return;
+  const contactId = activeContact.id;
+  const blocked = !activeBlockStatus.blocked_by_me;
+  elements.chatBlockToggle.disabled = true;
+  try {
+    await setContactBlocked(contactId, blocked);
+  } catch (error) {
+    setNotice(elements.sidebarNotice, error.message || "Não foi possível alterar o bloqueio.", true);
+    if (activeContact && activeContact.id === contactId) elements.chatBlockToggle.disabled = false;
+  }
+}
+
 async function loadConversations() {
   setNotice(elements.sidebarNotice, "");
   const conversations = [];
   for (let offset = 0; ; offset += 500) {
     const { data, error } = await supabaseClient
       .from("conversations")
-      .select("id, user1_id, user2_id, created_at")
+      .select("id, user1_id, user2_id, created_at, last_message_at")
       .order("created_at", { ascending: false })
       .order("id")
       .range(offset, offset + 499);
@@ -868,6 +975,15 @@ async function loadConversations() {
   }
 
   try {
+    const localStats = new Map();
+    for (const message of await localOwnerMessages()) {
+      const stats = localStats.get(message.conversation_id) || { unread: 0, lastMessageAt: 0 };
+      stats.lastMessageAt = Math.max(stats.lastMessageAt, Date.parse(message.created_at) || 0);
+      if (message.sender_id !== currentUser.id && !message.read_at && !message.seen_locally) {
+        stats.unread += 1;
+      }
+      localStats.set(message.conversation_id, stats);
+    }
     const items = (await Promise.all(
       conversations.map(async (conversation) => ({
         conversation,
@@ -875,8 +991,18 @@ async function loadConversations() {
         local: await localGet("conversations", conversation.id),
       })),
     )).filter((item) => !item.local || !item.local.hidden);
+    items.sort((a, b) => {
+      const timestamp = (item) => Math.max(
+        Date.parse(item.conversation.last_message_at) || 0,
+        localStats.get(item.conversation.id)?.lastMessageAt || 0,
+        Date.parse(item.conversation.created_at) || 0,
+      );
+      return timestamp(b) - timestamp(a) || a.conversation.id.localeCompare(b.conversation.id);
+    });
     elements.conversationList.replaceChildren(
-      ...items.map(({ conversation, contact }) => makeConversationItem(conversation, contact)),
+      ...items.map(({ conversation, contact }) => makeConversationItem(
+        conversation, contact, localStats.get(conversation.id)?.unread || 0,
+      )),
     );
     elements.conversationCount.textContent = String(items.length);
     refreshSidebarNotice();
@@ -1123,18 +1249,29 @@ function isActiveConversationVisible(conversationId) {
 
 async function markMessagesRead(conversationId) {
   try {
-    for (const message of await localMessages(conversationId)) {
-      if (message.sender_id === currentUser.id || message.read_at) continue;
-      const { error } = await supabaseClient.rpc("send_message_event", {
-        conversation_uuid: conversationId, message_uuid: message.id, event_kind: "read",
-      });
-      if (error) throw error;
-      message.read_at = new Date().toISOString();
+    const messages = await localMessages(conversationId);
+    for (const message of messages) {
+      if (message.sender_id === currentUser.id || message.read_at || message.seen_locally) continue;
+      message.seen_locally = true;
       await updateLocalMessage(message);
+    }
+    await loadConversations();
+    for (const message of messages) {
+      if (message.sender_id === currentUser.id || message.read_at) continue;
+      await confirmMessageRead(message);
     }
   } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Não foi possível confirmar a leitura.", true);
   }
+}
+
+async function confirmMessageRead(message) {
+  const { error } = await supabaseClient.rpc("send_message_event", {
+    conversation_uuid: message.conversation_id, message_uuid: message.id, event_kind: "read",
+  });
+  if (error) throw error;
+  message.read_at = new Date().toISOString();
+  await updateLocalMessage(message);
 }
 
 function notifyIncomingMessage() {
@@ -1169,6 +1306,7 @@ async function handleConversationDeleted(conversationId) {
       activeConversation = null;
       activeContact = null;
       activeEncryptionKey = null;
+      activeBlockStatus = null;
       messageById = new Map();
       messageStatusById = new Map();
       clearAudioPlayers();
@@ -1209,6 +1347,7 @@ async function syncMailbox() {
   const owner = currentUser.id;
   syncInProgress = (async () => {
     let messagesChanged = false;
+    let blockedPending = false;
     let events;
     do {
       const eventsResult = await supabaseClient.from("message_events")
@@ -1252,6 +1391,9 @@ async function syncMailbox() {
         await finishMessageDeletion(message);
         continue;
       }
+      if (message.sender_id !== owner && message.seen_locally && !message.read_at) {
+        await confirmMessageRead(message);
+      }
       if (!message.pending || message.sender_id !== owner) continue;
       const { error } = await supabaseClient.from("messages").insert({
         id: message.id, conversation_id: message.conversation_id, sender_id: owner,
@@ -1260,7 +1402,19 @@ async function syncMailbox() {
           msg_type: "audio", audio_path: message.audio_path, audio_duration_sec: message.audio_duration_sec,
         } : {}),
       });
-      if (error && error.code !== "23505") throw error;
+      if (error && error.code !== "23505") {
+        if (error.code === "42501") {
+          const status = await getBlockStatus(message.conversation_id);
+          if (status.blocked_by_me || status.blocked_by_contact) {
+            blockedPending = true;
+            if (message.conversation_id === activeConversationId) {
+              await refreshBlockStatus(message.conversation_id);
+            }
+            continue;
+          }
+        }
+        throw error;
+      }
       if (message.msg_type === "audio") {
         const cached = await getAudio(message.id);
         if (!cached || !cached.encryptedBlob) throw new Error("Áudio pendente não encontrado neste dispositivo.");
@@ -1334,9 +1488,25 @@ async function syncMailbox() {
       }
     } while (messages.length === 500);
     if (activeConversationId && messagesChanged) renderMessages();
-    if (conversationsChanged) await loadConversations();
     if (activeConversationId && isActiveConversationVisible(activeConversationId)) {
       await markMessagesRead(activeConversationId);
+    } else if (conversationsChanged) {
+      await loadConversations();
+    }
+    if (activeConversationId) {
+      const conversationId = activeConversationId;
+      try {
+        await refreshBlockStatus(conversationId);
+      } catch (error) {
+        if (conversationId === activeConversationId) {
+          activeBlockStatus = null;
+          updateChatControls();
+        }
+        throw error;
+      }
+    }
+    if (blockedPending) {
+      setNotice(elements.sidebarNotice, "Há mensagens pendentes em uma conversa bloqueada. Elas não serão enviadas enquanto o bloqueio estiver ativo.", true);
     }
   })();
   try {
@@ -1414,6 +1584,7 @@ async function openConversation(conversation, contact) {
   activeConversation = conversation;
   activeContact = contact;
   activeEncryptionKey = null;
+  activeBlockStatus = null;
   messageById = new Map();
   messageStatusById = new Map();
   clearAudioPlayers();
@@ -1423,6 +1594,9 @@ async function openConversation(conversation, contact) {
   elements.messageSubmit.disabled = true;
   elements.emojiToggle.disabled = true;
   elements.audioRecord.disabled = true;
+  elements.chatBlockToggle.disabled = true;
+  elements.chatBlockToggle.textContent = "Bloquear";
+  elements.chatBlockNotice.classList.add("is-hidden");
   updateCharacterCount();
   setAnimalAvatar(elements.chatAvatar, contact.avatar_id);
   elements.chatContactName.textContent = contact.name;
@@ -1452,10 +1626,13 @@ async function openConversation(conversation, contact) {
   if (sequence !== conversationOpenSequence) {
     return;
   }
-  elements.messageInput.disabled = !activeEncryptionKey;
-  elements.messageSubmit.disabled = !activeEncryptionKey;
-  elements.emojiToggle.disabled = !activeEncryptionKey;
-  elements.audioRecord.disabled = !activeEncryptionKey;
+  try {
+    await refreshBlockStatus(conversationId);
+  } catch (error) {
+    encryptionError = error.message || "Não foi possível verificar o bloqueio da conversa.";
+  }
+  if (sequence !== conversationOpenSequence) return;
+  updateChatControls();
   await loadConversations();
 
   if (sequence !== conversationOpenSequence) {
@@ -1645,6 +1822,10 @@ async function handleMessageSubmit(event) {
     setNotice(elements.sidebarNotice, "A chave desta conversa não está disponível neste dispositivo.", true);
     return;
   }
+  if (!activeBlockStatus || activeBlockStatus.blocked_by_me || activeBlockStatus.blocked_by_contact) {
+    setNotice(elements.sidebarNotice, "Não é possível enviar nesta conversa enquanto o bloqueio estiver ativo ou não puder ser verificado.", true);
+    return;
+  }
 
   elements.messageSubmit.disabled = true;
   const conversationId = activeConversationId;
@@ -1663,6 +1844,7 @@ async function handleMessageSubmit(event) {
       pending: true,
     };
     await saveLocalMessage(message);
+    await loadConversations();
     if (conversationId === activeConversationId) {
       messageById.set(pendingMessageId, { ...message, plaintext: body });
       renderMessages();
@@ -1674,8 +1856,7 @@ async function handleMessageSubmit(event) {
     setNotice(elements.sidebarNotice, error.message || "Não foi possível enviar a mensagem.", true);
   } finally {
     if (conversationId === activeConversationId) {
-      elements.messageInput.disabled = !activeEncryptionKey;
-      elements.messageSubmit.disabled = !activeEncryptionKey;
+      updateChatControls();
     }
   }
 }
@@ -1707,7 +1888,8 @@ async function toggleAudioRecording() {
     if (audioRecorder.state !== "inactive") stopAudioRecording();
     return;
   }
-  if (!activeEncryptionKey || !currentUser || !activeConversationId) return;
+  if (!activeEncryptionKey || !currentUser || !activeConversationId || !activeBlockStatus
+    || activeBlockStatus.blocked_by_me || activeBlockStatus.blocked_by_contact) return;
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder !== "function") {
     setNotice(elements.sidebarNotice, "Gravação de áudio não disponível neste navegador ou WebView.", true);
     return;
@@ -1747,7 +1929,8 @@ async function toggleAudioRecording() {
       const elapsed = performance.now() - recordingStarted;
       stopAudioRecording();
       audioRecorder = null;
-      if (failed || !currentUser || currentUser.id !== owner || activeConversationId !== conversationId) return;
+      if (failed || !currentUser || currentUser.id !== owner || activeConversationId !== conversationId
+        || !activeBlockStatus || activeBlockStatus.blocked_by_me || activeBlockStatus.blocked_by_contact) return;
       if (elapsed > MAX_AUDIO_MS || !chunks.length) {
         setNotice(elements.sidebarNotice, "A gravação ultrapassou 30 segundos ou está vazia; grave novamente.", true);
         return;
@@ -1772,7 +1955,7 @@ async function toggleAudioRecording() {
     audioRecorder = null;
     setNotice(elements.sidebarNotice, error.message || "Não foi possível acessar o microfone.", true);
   } finally {
-    elements.audioRecord.disabled = !activeEncryptionKey;
+    updateChatControls();
   }
 }
 
@@ -1803,6 +1986,7 @@ async function sendRecordedAudio(blob, duration, conversationId, key, owner) {
     throw error;
   }
   if (!currentUser || currentUser.id !== owner) return;
+  await loadConversations();
   if (conversationId === activeConversationId) {
     messageById.set(id, { ...message, audioBlob: blob });
     renderMessages();
@@ -1880,6 +2064,9 @@ function openProfile() {
   elements.profileModal.classList.remove("is-hidden");
   elements.profileModal.classList.add("is-profile-fullscreen");
   document.body.classList.add("profile-open");
+  void loadBlockedContacts().catch((error) => {
+    setNotice(elements.profileNotice, error.message || "Não foi possível carregar os contatos bloqueados.", true);
+  });
 
   if (!document.fullscreenEnabled || typeof elements.profileModal.requestFullscreen !== "function") {
     return;
@@ -1955,6 +2142,7 @@ async function handleSignOut() {
   activeConversation = null;
   activeContact = null;
   activeEncryptionKey = null;
+  activeBlockStatus = null;
   messageById = new Map();
   messageStatusById = new Map();
   keyRecoveryWarning = "";
@@ -2003,6 +2191,7 @@ function configureEvents() {
   elements.profileOpen.addEventListener("click", () => {
     openProfile();
   });
+  elements.chatBlockToggle.addEventListener("click", () => void toggleContactBlock());
   elements.profileClose.addEventListener("click", closeProfile);
   elements.profileModal.addEventListener("click", (event) => {
     if (event.target === elements.profileModal) {

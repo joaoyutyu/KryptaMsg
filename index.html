@@ -129,8 +129,10 @@
                   <p id="chat-key-fingerprint" class="key-fingerprint">Aguardando chave</p>
                 </div>
               </details>
+              <button id="chat-block-toggle" class="block-button" type="button" disabled>Bloquear</button>
               <span id="realtime-indicator" class="connection-indicator" aria-label="Conectando"></span>
             </header>
+            <p id="chat-block-notice" class="chat-block-notice is-hidden" role="status"></p>
             <div id="message-list" class="message-list" aria-live="polite" aria-relevant="additions"></div>
             <form id="message-form" class="message-form">
               <div class="message-composer">
@@ -206,6 +208,10 @@
           </label>
           <button class="button button-primary button-wide" type="submit">Salvar alterações</button>
         </form>
+        <section class="blocked-section" aria-labelledby="blocked-title">
+          <h3 id="blocked-title">Contatos bloqueados</h3>
+          <div id="blocked-list"></div>
+        </section>
         <p id="profile-notice" class="notice" role="status" aria-live="polite"></p>
         <button id="sign-out" class="button button-quiet button-wide" type="button">Sair da conta</button>
       </section>

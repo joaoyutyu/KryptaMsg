@@ -660,6 +660,63 @@ button:disabled {
   cursor: pointer;
 }
 
+.conversation-unread {
+  display: grid;
+  min-width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 999px;
+  padding: 0 5px;
+  background: #7c3aed;
+  color: #fff;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.block-button,
+.blocked-unblock {
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 9px;
+  background: transparent;
+  color: var(--accent-soft);
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.block-button:disabled,
+.blocked-unblock:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.chat-block-notice {
+  margin: 0 16px;
+  color: var(--accent-soft);
+  font-size: 0.78rem;
+}
+
+.blocked-section {
+  margin-top: 20px;
+}
+
+.blocked-section h3 {
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.blocked-contact {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 .conversation-actions {
   position: relative;
   flex: 0 0 auto;
