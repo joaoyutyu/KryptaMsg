@@ -30,12 +30,13 @@
             <span>E-mail</span>
             <input id="auth-email" name="email" type="email" inputmode="email" autocomplete="email" maxlength="254" placeholder="voce@exemplo.com" required>
           </label>
-          <label class="field">
-            <span>Senha</span>
-            <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="6" required>
+          <label id="code-field" class="field is-hidden">
+            <span>Código recebido por e-mail</span>
+            <input id="auth-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000">
           </label>
-          <button id="auth-submit" class="button button-primary button-wide" type="submit">Entrar</button>
-          <button id="auth-resend" class="button button-quiet button-wide is-hidden" type="button">Reenviar e-mail de confirmação</button>
+          <button id="auth-submit" class="button button-primary button-wide" type="submit">Enviar código</button>
+          <button id="auth-resend" class="button button-quiet button-wide is-hidden" type="button">Reenviar código</button>
+          <button id="auth-change-email" class="button button-quiet button-wide is-hidden" type="button">Trocar e-mail</button>
         </form>
         <p id="auth-notice" class="notice" role="status" aria-live="polite"></p>
       </section>
@@ -208,6 +209,13 @@
           </label>
           <button class="button button-primary button-wide" type="submit">Salvar alterações</button>
         </form>
+        <section class="contact-sync-section">
+          <label class="contact-sync-toggle">
+            <span>Sincronizar IDs na conta</span>
+            <input id="sync-contacts" type="checkbox">
+          </label>
+          <button id="clear-saved-contacts" class="button button-quiet button-wide" type="button">Limpar IDs salvos no servidor</button>
+        </section>
         <section class="blocked-section" aria-labelledby="blocked-title">
           <h3 id="blocked-title">Contatos bloqueados</h3>
           <div id="blocked-list"></div>

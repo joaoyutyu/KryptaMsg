@@ -27,10 +27,12 @@ const elements = {
   authForm: document.querySelector("#auth-form"),
   authName: document.querySelector("#auth-name"),
   authEmail: document.querySelector("#auth-email"),
-  authPassword: document.querySelector("#auth-password"),
+  authCode: document.querySelector("#auth-code"),
+  codeField: document.querySelector("#code-field"),
   nameField: document.querySelector("#name-field"),
   authSubmit: document.querySelector("#auth-submit"),
   authResend: document.querySelector("#auth-resend"),
+  authChangeEmail: document.querySelector("#auth-change-email"),
   loginTab: document.querySelector("#login-tab"),
   signupTab: document.querySelector("#signup-tab"),
   authNotice: document.querySelector("#auth-notice"),
@@ -77,12 +79,17 @@ const elements = {
   profileName: document.querySelector("#profile-name"),
   profileAvatarPicker: document.querySelector("#profile-avatar-picker"),
   profileNotice: document.querySelector("#profile-notice"),
+  syncContacts: document.querySelector("#sync-contacts"),
+  clearSavedContacts: document.querySelector("#clear-saved-contacts"),
   blockedList: document.querySelector("#blocked-list"),
   signOut: document.querySelector("#sign-out"),
 };
 
 let supabaseClient = null;
 let authMode = "login";
+let authStage = "email";
+let pendingOtpEmail = "";
+let pendingOtpName = "";
 let currentUser = null;
 let currentProfile = null;
 let currentKeyPair = null;
@@ -94,6 +101,10 @@ let activeBlockStatus = null;
 let realtimeChannel = null;
 let messageEventsChannel = null;
 let presenceChannel = null;
+let sessionChannel = null;
+let activeSessionId = null;
+let sessionCheckInProgress = null;
+let sessionTerminationInProgress = null;
 let onlineUserIds = new Set();
 let messageById = new Map();
 let messageStatusById = new Map();
@@ -107,6 +118,7 @@ let toastTimeout = 0;
 let pendingNotificationCount = 0;
 let localDatabase = null;
 let syncInProgress = null;
+let contactsSyncPending = false;
 let audioDatabase = null;
 let audioRecorder = null;
 let audioStream = null;
@@ -116,6 +128,7 @@ let audioObjectUrls = [];
 
 const MESSAGE_UNAVAILABLE = "[Mensagem criptografada indisponível neste dispositivo]";
 const KEY_STORAGE_PREFIX = "zaptexto.ecdh.p256.v1:";
+const SESSION_STORAGE_PREFIX = "kryptamsg.active-session.v1:";
 
 function idbRequest(request) {
   return new Promise((resolve, reject) => {
@@ -704,12 +717,20 @@ function showAuthentication() {
 
 function setAuthMode(mode) {
   authMode = mode;
+  authStage = "email";
+  pendingOtpEmail = "";
+  pendingOtpName = "";
   const isSignup = mode === "signup";
   elements.authResend.classList.add("is-hidden");
+  elements.authChangeEmail.classList.add("is-hidden");
+  elements.codeField.classList.add("is-hidden");
+  elements.authCode.required = false;
+  elements.authCode.value = "";
+  elements.authEmail.readOnly = false;
+  elements.authName.readOnly = false;
   elements.nameField.classList.toggle("is-hidden", !isSignup);
   elements.authName.required = isSignup;
-  elements.authPassword.autocomplete = isSignup ? "new-password" : "current-password";
-  elements.authSubmit.textContent = isSignup ? "Criar conta" : "Entrar";
+  elements.authSubmit.textContent = "Enviar código";
   elements.loginTab.classList.toggle("is-active", !isSignup);
   elements.signupTab.classList.toggle("is-active", isSignup);
   elements.loginTab.setAttribute("aria-selected", String(!isSignup));
@@ -721,6 +742,7 @@ function setAuthBusy(isBusy) {
   [
     elements.authSubmit,
     elements.authResend,
+    elements.authChangeEmail,
     elements.loginTab,
     elements.signupTab,
   ].forEach((button) => { button.disabled = isBusy; });
@@ -732,6 +754,7 @@ function setProfilePresentation(profile) {
   elements.profileDisplayName.textContent = profile.name;
   elements.profilePublicId.textContent = profile.public_id;
   elements.profileName.value = profile.name;
+  elements.syncContacts.checked = profile.sync_contacts_enabled;
   elements.profilePresence.dataset.userId = currentUser.id;
   elements.profileHeaderPresenceDot.dataset.userId = currentUser.id;
   elements.profileModalPresenceDot.dataset.userId = currentUser.id;
@@ -739,23 +762,150 @@ function setProfilePresentation(profile) {
 }
 
 async function loadProfile() {
+  const owner = currentUser.id;
   const { data, error } = await supabaseClient
     .from("profiles")
-    .select("id, name, public_id, public_key, avatar_id")
+    .select("id, name, public_id, public_key, avatar_id, active_session_id, sync_contacts_enabled")
     .eq("id", currentUser.id)
     .single();
 
   if (error) {
     throw error;
   }
+  if (!currentUser || currentUser.id !== owner) return;
   currentProfile = data;
   setProfilePresentation(data);
 }
 
+function sessionStorageKey(userId) {
+  return `${SESSION_STORAGE_PREFIX}${userId}`;
+}
+
+async function closeSessionChannel() {
+  if (!sessionChannel) return;
+  const channel = sessionChannel;
+  sessionChannel = null;
+  const status = await supabaseClient.removeChannel(channel);
+  if (status !== "ok") throw new Error(`Não foi possível encerrar o canal de sessão (${status}).`);
+}
+
+function startSessionChannel() {
+  if (!currentUser || sessionChannel) return;
+  const owner = currentUser.id;
+  const channel = supabaseClient.channel(`kryptamsg-session-${owner}`)
+    .on("postgres_changes", {
+      event: "UPDATE", schema: "public", table: "profiles", filter: `id=eq.${owner}`,
+    }, () => {
+      void checkActiveSession().catch((error) => {
+        setNotice(elements.sidebarNotice, error.message || "Não foi possível verificar a sessão.", true);
+      });
+    })
+    .subscribe((status) => {
+      if (sessionChannel !== channel) return;
+      if (status === "SUBSCRIBED") {
+        void checkActiveSession().catch((error) => {
+          setNotice(elements.sidebarNotice, error.message || "Não foi possível verificar a sessão.", true);
+        });
+      } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+        setNotice(elements.sidebarNotice, "Falha na conexão de monitoramento da sessão.", true);
+      }
+    });
+  sessionChannel = channel;
+}
+
+async function claimActiveSession() {
+  const owner = currentUser.id;
+  const sessionId = crypto.randomUUID();
+  let stored = false;
+  try {
+    localStorage.setItem(sessionStorageKey(owner), sessionId);
+    stored = true;
+    activeSessionId = sessionId;
+    const { error } = await supabaseClient.from("profiles")
+      .update({ active_session_id: sessionId, session_updated_at: new Date().toISOString() })
+      .eq("id", owner).select("id").single();
+    if (error) throw error;
+    startSessionChannel();
+    if (!await checkActiveSession()) throw new Error("Sua conta foi conectada em outro dispositivo.");
+  } catch (error) {
+    const failures = [error.message || "Não foi possível registrar a sessão."];
+    if (stored) {
+      try {
+        if (localStorage.getItem(sessionStorageKey(owner)) === sessionId) {
+          localStorage.removeItem(sessionStorageKey(owner));
+        }
+      } catch (storageError) {
+        failures.push(storageError.message || "Falha ao limpar a sessão local.");
+      }
+    }
+    if (currentUser && currentUser.id === owner && (activeSessionId === sessionId || !activeSessionId)) {
+      activeSessionId = null;
+      currentUser = null;
+      try {
+        await closeSessionChannel();
+      } catch (channelError) {
+        failures.push(channelError.message || "Falha ao encerrar o canal de sessão.");
+      }
+      try {
+        const signOut = await supabaseClient.auth.signOut({ scope: "local" });
+        if (signOut.error) failures.push(signOut.error.message);
+      } catch (signOutError) {
+        failures.push(signOutError.message || "Falha ao encerrar a sessão.");
+      }
+    }
+    throw new Error(failures.join(" "));
+  }
+}
+
+async function checkActiveSession() {
+  if (!currentUser || !activeSessionId) return false;
+  const owner = currentUser.id;
+  const sessionId = activeSessionId;
+  if (sessionCheckInProgress && sessionCheckInProgress.owner === owner
+    && sessionCheckInProgress.sessionId === sessionId) return sessionCheckInProgress.promise;
+  const check = { owner, sessionId, promise: null };
+  check.promise = (async () => {
+    const { data, error } = await supabaseClient.from("profiles")
+      .select("active_session_id").eq("id", owner).single();
+    if (error) throw error;
+    if (!currentUser || currentUser.id !== owner || activeSessionId !== sessionId) return false;
+    const stored = localStorage.getItem(sessionStorageKey(owner));
+    if (stored && stored !== activeSessionId && stored === data.active_session_id) {
+      activeSessionId = stored;
+    }
+    if (data.active_session_id !== activeSessionId || !stored) {
+      await terminateSupersededSession();
+      return false;
+    }
+    return true;
+  })();
+  sessionCheckInProgress = check;
+  try {
+    return await check.promise;
+  } finally {
+    if (sessionCheckInProgress === check) sessionCheckInProgress = null;
+  }
+}
+
 async function enterAuthenticatedApp() {
+  const owner = currentUser.id;
+  const isCurrent = () => currentUser && currentUser.id === owner && activeSessionId;
   await loadProfile();
+  if (!isCurrent()) return;
   await openLocalDatabase();
+  if (!isCurrent()) return;
   showAuthenticatedApp();
+  let contactsError = "";
+  if (currentProfile.sync_contacts_enabled) {
+    try {
+      await restoreSavedContacts();
+      await syncExistingContacts();
+    } catch (error) {
+      contactsError = error.message || "Não foi possível sincronizar os contatos.";
+      contactsSyncPending = true;
+    }
+    if (!isCurrent()) return;
+  }
   keyRecoveryWarning = "";
   keyRecoveryWarningIsError = false;
   presenceNotice = "";
@@ -765,11 +915,14 @@ async function enterAuthenticatedApp() {
     keyRecoveryWarning = error.message || "Não foi possível inicializar a criptografia neste dispositivo.";
     keyRecoveryWarningIsError = true;
   }
+  if (!isCurrent()) return;
   startPresence();
   startMessageEvents();
   await syncMailbox();
+  if (!isCurrent()) return;
   await loadConversations();
-  refreshSidebarNotice();
+  if (!isCurrent()) return;
+  refreshSidebarNotice(contactsError, Boolean(contactsError));
 }
 
 function makeConversationItem(conversation, contact, unreadCount) {
@@ -956,8 +1109,7 @@ async function toggleContactBlock() {
   }
 }
 
-async function loadConversations() {
-  setNotice(elements.sidebarNotice, "");
+async function fetchConversations() {
   const conversations = [];
   for (let offset = 0; ; offset += 500) {
     const { data, error } = await supabaseClient
@@ -966,15 +1118,17 @@ async function loadConversations() {
       .order("created_at", { ascending: false })
       .order("id")
       .range(offset, offset + 499);
-    if (error) {
-      setNotice(elements.sidebarNotice, error.message, true);
-      return;
-    }
+    if (error) throw error;
     conversations.push(...data);
     if (data.length < 500) break;
   }
+  return conversations;
+}
 
+async function loadConversations() {
+  setNotice(elements.sidebarNotice, "");
   try {
+    const conversations = await fetchConversations();
     const localStats = new Map();
     for (const message of await localOwnerMessages()) {
       const stats = localStats.get(message.conversation_id) || { unread: 0, lastMessageAt: 0 };
@@ -1008,6 +1162,49 @@ async function loadConversations() {
     refreshSidebarNotice();
   } catch (error) {
     setNotice(elements.sidebarNotice, error.message || "Erro ao carregar conversas.", true);
+  }
+}
+
+async function saveContacts(contacts) {
+  if (!currentProfile || !currentProfile.sync_contacts_enabled || contacts.length === 0) return;
+  const rows = contacts.map((contact) => ({
+    owner_id: currentUser.id, contact_id: contact.id, contact_public_id: contact.public_id,
+  }));
+  for (let offset = 0; offset < rows.length; offset += 500) {
+    const { error } = await supabaseClient.from("saved_contacts")
+      .upsert(rows.slice(offset, offset + 500), { onConflict: "owner_id,contact_id" });
+    if (error) throw error;
+  }
+}
+
+async function syncExistingContacts() {
+  const conversations = await fetchConversations();
+  const contacts = await Promise.all(conversations.map(async (conversation) => {
+    const local = await localGet("conversations", conversation.id);
+    return local && local.hidden ? null : getConversationContact(conversation.id);
+  }));
+  await saveContacts(contacts.filter(Boolean));
+}
+
+async function restoreSavedContacts() {
+  const contacts = [];
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await supabaseClient.from("saved_contacts")
+      .select("contact_id").order("contact_id").range(offset, offset + 499);
+    if (error) throw error;
+    contacts.push(...data);
+    if (data.length < 500) break;
+  }
+  const existing = new Set((await fetchConversations()).map((conversation) =>
+    conversation.user1_id === currentUser.id ? conversation.user2_id : conversation.user1_id));
+  const rows = contacts.filter((contact) => !existing.has(contact.contact_id)).map((contact) => {
+    const [user1_id, user2_id] = [currentUser.id, contact.contact_id].sort();
+    return { user1_id, user2_id };
+  });
+  for (let offset = 0; offset < rows.length; offset += 500) {
+    const { error } = await supabaseClient.from("conversations")
+      .upsert(rows.slice(offset, offset + 500), { onConflict: "user1_id,user2_id", ignoreDuplicates: true });
+    if (error) throw error;
   }
 }
 
@@ -1480,6 +1677,7 @@ async function syncMailbox() {
         if (error) throw error;
         if (inserted && isIncoming) {
           conversationsChanged = true;
+          contactsSyncPending = true;
           if (!isActiveConversationVisible(message.conversation_id)) notifyIncomingMessage();
         }
         if (message.conversation_id === activeConversationId && inserted) {
@@ -1487,6 +1685,11 @@ async function syncMailbox() {
         }
       }
     } while (messages.length === 500);
+    if (contactsSyncPending && currentProfile && currentProfile.sync_contacts_enabled) {
+      await restoreSavedContacts();
+      await syncExistingContacts();
+      contactsSyncPending = false;
+    }
     if (activeConversationId && messagesChanged) renderMessages();
     if (activeConversationId && isActiveConversationVisible(activeConversationId)) {
       await markMessagesRead(activeConversationId);
@@ -1707,8 +1910,28 @@ async function startConversation(publicId) {
   const done = idbTransaction(transaction);
   transaction.objectStore("conversations").put({ owner: currentUser.id, id: conversation.id, hidden: false });
   await done;
+  let contactsError = "";
+  try {
+    await saveContacts([contact]);
+  } catch (error) {
+    contactsSyncPending = true;
+    contactsError = error.message || "Não foi possível sincronizar o contato.";
+  }
   await openConversation(conversation, contact);
+  if (contactsError) setNotice(elements.sidebarNotice, contactsError, true);
   elements.contactPublicId.value = "";
+}
+
+function authRedirectUrl() {
+  if (!["http:", "https:"].includes(window.location.protocol)) return undefined;
+  return new URL(".", window.location.href).href;
+}
+
+async function sendEmailCode(email, name) {
+  const options = { shouldCreateUser: true, emailRedirectTo: authRedirectUrl() };
+  if (name) options.data = { name };
+  const { error } = await supabaseClient.auth.signInWithOtp({ email, options });
+  if (error) throw error;
 }
 
 async function handleAuthSubmit(event) {
@@ -1721,52 +1944,42 @@ async function handleAuthSubmit(event) {
   setAuthBusy(true);
   try {
     const email = elements.authEmail.value.trim();
-    const password = elements.authPassword.value;
     if (!email || !elements.authEmail.validity.valid) {
       throw new Error("Informe um e-mail válido.");
     }
 
-    if (authMode === "signup") {
-      const name = elements.authName.value.trim();
-      if (!name) {
-        throw new Error("Informe seu nome.");
-      }
-      const { data, error } = await supabaseClient.auth.signUp({
-        email,
-        password,
-        options: {
-          data: { name },
-        },
-      });
-      if (error) {
-        throw error;
-      }
-      if (data.session) {
-        const { error: signOutError } = await supabaseClient.auth.signOut();
-        if (signOutError) {
-          throw new Error(`Ative a confirmação de e-mail no Supabase. Não foi possível encerrar a sessão: ${signOutError.message}`);
-        }
-        throw new Error("Ative a confirmação de e-mail no Supabase antes de permitir cadastros.");
-      }
-      elements.authPassword.value = "";
+    if (authStage === "email") {
+      const name = authMode === "signup" ? elements.authName.value.trim() : "";
+      if (authMode === "signup" && !name) throw new Error("Informe seu nome.");
+      await sendEmailCode(email, name);
+      pendingOtpEmail = email;
+      pendingOtpName = name;
+      authStage = "code";
+      elements.authEmail.readOnly = true;
+      elements.authName.readOnly = true;
+      elements.codeField.classList.remove("is-hidden");
+      elements.authCode.required = true;
       elements.authResend.classList.remove("is-hidden");
-      setNotice(elements.authNotice, "Confira seu e-mail e clique no link de confirmação antes de entrar.");
+      elements.authChangeEmail.classList.remove("is-hidden");
+      elements.authSubmit.textContent = "Verificar código";
+      setNotice(elements.authNotice, "Confira seu e-mail e digite o código recebido.");
       return;
-    } else {
-      const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
-      if (error) {
-        if (error.code === "email_not_confirmed") {
-          elements.authPassword.value = "";
-          elements.authResend.classList.remove("is-hidden");
-          setNotice(elements.authNotice, "Confirme seu e-mail antes de entrar.");
-          return;
-        }
-        throw error;
-      }
-      currentUser = data.user;
     }
 
+    const token = elements.authCode.value.replace(/\D/g, "").trim();
+    if (token.length !== 6) throw new Error("Informe os 6 dígitos recebidos por e-mail.");
+    const { data, error } = await supabaseClient.auth.verifyOtp({
+      email: pendingOtpEmail, token, type: "email",
+    });
+    if (error) throw error;
+    if (!data.session || !data.user) throw new Error("Não foi possível iniciar a sessão.");
+    currentUser = data.user;
+    await claimActiveSession();
+    elements.authCode.value = "";
     await enterAuthenticatedApp();
+    if (currentProfile && currentProfile.name === "Usuário" && !pendingOtpName) {
+      showToast("Conta criada. Escolha seu nome no Perfil.");
+    }
   } catch (error) {
     const notice = elements.appScreen.classList.contains("is-hidden") ? elements.authNotice : elements.sidebarNotice;
     setNotice(notice, error.message || "Não foi possível acessar sua conta.", true);
@@ -1775,19 +1988,14 @@ async function handleAuthSubmit(event) {
   }
 }
 
-async function resendConfirmationEmail() {
-  const email = elements.authEmail.value.trim();
-  if (!email || !elements.authEmail.validity.valid) {
-    setNotice(elements.authNotice, "Informe um e-mail válido para receber a confirmação.", true);
-    return;
-  }
+async function resendEmailCode() {
+  if (!pendingOtpEmail) return;
   setAuthBusy(true);
   try {
-    const { error } = await supabaseClient.auth.resend({ type: "signup", email });
-    if (error) throw error;
-    setNotice(elements.authNotice, "Se o cadastro estiver pendente, enviaremos outro e-mail de confirmação.");
+    await sendEmailCode(pendingOtpEmail, pendingOtpName);
+    setNotice(elements.authNotice, "Código reenviado. Use o código mais recente.");
   } catch (error) {
-    setNotice(elements.authNotice, error.message || "Não foi possível reenviar o e-mail.", true);
+    setNotice(elements.authNotice, error.message || "Não foi possível reenviar o código.", true);
   } finally {
     setAuthBusy(false);
   }
@@ -2038,7 +2246,7 @@ async function handleProfileSave(event) {
     .from("profiles")
     .update({ name, avatar_id: selectedAvatarId })
     .eq("id", currentUser.id)
-    .select("id, name, public_id, public_key, avatar_id")
+    .select("id, name, public_id, public_key, avatar_id, active_session_id, sync_contacts_enabled")
     .single();
 
   if (error) {
@@ -2053,6 +2261,47 @@ async function handleProfileSave(event) {
     const refreshedContact = await getConversationContact(activeConversationId);
     activeContact = refreshedContact;
     setAnimalAvatar(elements.chatAvatar, refreshedContact.avatar_id);
+  }
+}
+
+async function updateContactSync() {
+  const enabled = elements.syncContacts.checked;
+  elements.syncContacts.disabled = true;
+  try {
+    const { data, error } = await supabaseClient.from("profiles")
+      .update({ sync_contacts_enabled: enabled }).eq("id", currentUser.id)
+      .select("id, name, public_id, public_key, avatar_id, active_session_id, sync_contacts_enabled").single();
+    if (error) throw error;
+    currentProfile = data;
+    setProfilePresentation(data);
+    if (enabled) {
+      await restoreSavedContacts();
+      await syncExistingContacts();
+      contactsSyncPending = false;
+      await loadConversations();
+    }
+    setNotice(elements.profileNotice, enabled ? "Sincronização de IDs ativada." : "Sincronização de IDs desativada.");
+  } catch (error) {
+    elements.syncContacts.checked = Boolean(currentProfile && currentProfile.sync_contacts_enabled);
+    if (currentProfile && currentProfile.sync_contacts_enabled) contactsSyncPending = true;
+    setNotice(elements.profileNotice, error.message || "Não foi possível atualizar a sincronização.", true);
+  } finally {
+    elements.syncContacts.disabled = false;
+  }
+}
+
+async function clearSavedContacts() {
+  if (!window.confirm("Remover os IDs salvos na conta? As conversas existentes não serão apagadas.")) return;
+  elements.clearSavedContacts.disabled = true;
+  try {
+    const { error } = await supabaseClient.from("saved_contacts").delete().eq("owner_id", currentUser.id);
+    if (error) throw error;
+    contactsSyncPending = false;
+    setNotice(elements.profileNotice, "IDs removidos do servidor. As conversas não foram apagadas.");
+  } catch (error) {
+    setNotice(elements.profileNotice, error.message || "Não foi possível limpar os IDs salvos.", true);
+  } finally {
+    elements.clearSavedContacts.disabled = false;
   }
 }
 
@@ -2116,28 +2365,12 @@ async function handleCopyPublicId() {
   }
 }
 
-async function handleSignOut() {
-  stopAudioRecording();
-  if (syncInProgress) {
-    try {
-      await syncInProgress;
-    } catch (error) {
-      setNotice(elements.profileNotice, error.message || "Não foi possível concluir a sincronização.", true);
-      return;
-    }
-  }
-  const presenceStopError = await stopPresence();
-  const { error } = await supabaseClient.auth.signOut();
-  if (error) {
-    startPresence();
-    setNotice(elements.profileNotice, error.message, true);
-    return;
-  }
-  await closeRealtimeChannel();
-  const messageEventsStopError = await closeMessageEventsChannel();
+function resetAuthenticatedState() {
+  conversationOpenSequence += 1;
   currentUser = null;
   currentProfile = null;
   currentKeyPair = null;
+  activeSessionId = null;
   activeConversationId = null;
   activeConversation = null;
   activeContact = null;
@@ -2150,6 +2383,7 @@ async function handleSignOut() {
   presenceNotice = "";
   onlineUserIds.clear();
   pendingNotificationCount = 0;
+  contactsSyncPending = false;
   refreshPresenceIndicators();
   elements.chatKeyFingerprint.textContent = "Chave indisponível";
   elements.messageInput.disabled = false;
@@ -2165,7 +2399,95 @@ async function handleSignOut() {
   elements.authForm.reset();
   setAuthMode("login");
   showAuthentication();
-  const cleanupErrors = [presenceStopError, messageEventsStopError].filter(Boolean);
+}
+
+async function terminateSupersededSession() {
+  if (sessionTerminationInProgress) return sessionTerminationInProgress;
+  const owner = currentUser && currentUser.id;
+  const sessionId = activeSessionId;
+  sessionTerminationInProgress = (async () => {
+    stopAudioRecording();
+    const failures = [];
+    try {
+      if (owner && localStorage.getItem(sessionStorageKey(owner)) === sessionId) {
+        localStorage.removeItem(sessionStorageKey(owner));
+      }
+    } catch (error) {
+      failures.push(error.message || "Falha ao limpar a sessão local.");
+    }
+    resetAuthenticatedState();
+    setNotice(elements.authNotice, "Sua conta foi conectada em outro dispositivo.", true);
+    try {
+      const error = await stopPresence();
+      if (error) failures.push(error);
+    } catch (error) {
+      failures.push(error.message || "Falha ao encerrar presença.");
+    }
+    try {
+      await closeRealtimeChannel();
+    } catch (error) {
+      failures.push(error.message || "Falha ao encerrar canal de conversa.");
+    }
+    try {
+      const eventsError = await closeMessageEventsChannel();
+      if (eventsError) failures.push(eventsError);
+    } catch (error) {
+      failures.push(error.message || "Falha ao encerrar canal de mensagens.");
+    }
+    try {
+      await closeSessionChannel();
+    } catch (error) {
+      failures.push(error.message || "Falha ao encerrar canal de sessão.");
+    }
+    try {
+      const { error } = await supabaseClient.auth.signOut({ scope: "local" });
+      if (error) failures.push(error.message);
+    } catch (error) {
+      failures.push(error.message || "Falha ao encerrar autenticação.");
+    }
+    if (failures.length) {
+      setNotice(elements.authNotice, `Sua conta foi conectada em outro dispositivo. Falha ao encerrar a sessão: ${failures.join(" ")}`, true);
+    }
+  })();
+  try {
+    await sessionTerminationInProgress;
+  } finally {
+    sessionTerminationInProgress = null;
+  }
+}
+
+async function handleSignOut() {
+  stopAudioRecording();
+  if (syncInProgress) {
+    try {
+      await syncInProgress;
+    } catch (error) {
+      setNotice(elements.profileNotice, error.message || "Não foi possível concluir a sincronização.", true);
+      return;
+    }
+  }
+  const owner = currentUser && currentUser.id;
+  const sessionId = activeSessionId;
+  const presenceStopError = await stopPresence();
+  const { error } = await supabaseClient.auth.signOut({ scope: "local" });
+  if (error) {
+    startPresence();
+    setNotice(elements.profileNotice, error.message, true);
+    return;
+  }
+  await closeRealtimeChannel();
+  const messageEventsStopError = await closeMessageEventsChannel();
+  let sessionStopError = "";
+  try {
+    await closeSessionChannel();
+  } catch (error) {
+    sessionStopError = error.message || "Não foi possível encerrar o canal de sessão.";
+  }
+  if (owner && localStorage.getItem(sessionStorageKey(owner)) === sessionId) {
+    localStorage.removeItem(sessionStorageKey(owner));
+  }
+  resetAuthenticatedState();
+  const cleanupErrors = [presenceStopError, messageEventsStopError, sessionStopError].filter(Boolean);
   if (cleanupErrors.length) {
     setNotice(elements.authNotice, `Sessão encerrada, mas ${cleanupErrors.join(" ")}`, true);
   }
@@ -2177,7 +2499,11 @@ function configureEvents() {
   elements.loginTab.addEventListener("click", () => setAuthMode("login"));
   elements.signupTab.addEventListener("click", () => setAuthMode("signup"));
   elements.authForm.addEventListener("submit", (event) => void handleAuthSubmit(event));
-  elements.authResend.addEventListener("click", () => void resendConfirmationEmail());
+  elements.authCode.addEventListener("input", () => {
+    elements.authCode.value = elements.authCode.value.replace(/\D/g, "").slice(0, 6);
+  });
+  elements.authResend.addEventListener("click", () => void resendEmailCode());
+  elements.authChangeEmail.addEventListener("click", () => setAuthMode(authMode));
   elements.audioRecord.addEventListener("click", () => void toggleAudioRecording());
   elements.searchForm.addEventListener("submit", (event) => void handleSearch(event));
   elements.messageForm.addEventListener("submit", (event) => void handleMessageSubmit(event));
@@ -2199,6 +2525,8 @@ function configureEvents() {
     }
   });
   elements.profileForm.addEventListener("submit", (event) => void handleProfileSave(event));
+  elements.syncContacts.addEventListener("change", () => void updateContactSync());
+  elements.clearSavedContacts.addEventListener("click", () => void clearSavedContacts());
   elements.profileCopyId.addEventListener("click", () => void handleCopyPublicId());
   elements.signOut.addEventListener("click", () => void handleSignOut());
   elements.emojiToggle.addEventListener("click", () => {
@@ -2234,30 +2562,38 @@ function configureEvents() {
     stopAudioRecording();
     void stopPresence();
     void closeMessageEventsChannel();
+    void closeSessionChannel().catch((error) => console.warn("Falha ao encerrar o canal de sessão.", error));
   });
   window.addEventListener("pageshow", (event) => {
     if (event.persisted && currentUser) {
       startPresence();
       startMessageEvents();
-      void syncMailbox().catch(() => {});
+      startSessionChannel();
+      void checkActiveSession().then((valid) => valid && syncMailbox()).catch((error) => {
+        setNotice(elements.sidebarNotice, error.message || "Não foi possível verificar a sessão.", true);
+      });
     }
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") stopAudioRecording();
     if (document.visibilityState === "visible") {
-      void syncMailbox().catch(() => {});
+      void checkActiveSession().then((valid) => valid && syncMailbox()).catch((error) => {
+        setNotice(elements.sidebarNotice, error.message || "Não foi possível verificar a sessão.", true);
+      });
       if (pendingNotificationCount > 0) {
         const count = pendingNotificationCount;
         pendingNotificationCount = 0;
         showToast(count === 1 ? "Você recebeu uma nova mensagem." : `Você recebeu ${count} novas mensagens.`);
       }
-      if (activeConversationId && isActiveConversationVisible(activeConversationId)) {
-        void markMessagesRead(activeConversationId);
-      }
     }
   });
-  window.addEventListener("online", () => { void syncMailbox().catch(() => {}); });
-  window.setInterval(() => { void syncMailbox().catch(() => {}); }, SYNC_INTERVAL_MS);
+  const checkAndSync = () => {
+    void checkActiveSession().then((valid) => valid && syncMailbox()).catch((error) => {
+      if (currentUser) setNotice(elements.sidebarNotice, error.message || "Não foi possível verificar a sessão.", true);
+    });
+  };
+  window.addEventListener("online", checkAndSync);
+  window.setInterval(checkAndSync, SYNC_INTERVAL_MS);
 }
 
 async function initialize() {
@@ -2287,9 +2623,20 @@ async function initialize() {
     }
 
     currentUser = data.session.user;
+    activeSessionId = localStorage.getItem(sessionStorageKey(currentUser.id));
+    if (!activeSessionId) {
+      const result = await supabaseClient.auth.signOut({ scope: "local" });
+      currentUser = null;
+      if (result.error) throw result.error;
+      setNotice(elements.authNotice, "Entre novamente usando o código enviado por e-mail.");
+      return;
+    }
+    startSessionChannel();
+    if (!await checkActiveSession()) return;
     await enterAuthenticatedApp();
   } catch (error) {
-    setNotice(elements.authNotice, error.message || "Não foi possível carregar seu perfil.", true);
+    const notice = elements.appScreen.classList.contains("is-hidden") ? elements.authNotice : elements.sidebarNotice;
+    setNotice(notice, error.message || "Não foi possível carregar seu perfil.", true);
   }
 }
 

@@ -702,6 +702,26 @@ button:disabled {
   margin-top: 20px;
 }
 
+.contact-sync-section {
+  margin-top: 20px;
+}
+
+.contact-sync-toggle {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text);
+  font-size: 0.88rem;
+}
+
+.contact-sync-toggle input {
+  width: 20px;
+  height: 20px;
+  accent-color: #7c3aed;
+}
+
 .blocked-section h3 {
   color: var(--text);
   font-size: 0.9rem;

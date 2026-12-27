@@ -35,6 +35,11 @@ alter table public.profiles
 alter table public.profiles
   add column if not exists avatar_id text;
 
+alter table public.profiles
+  add column if not exists active_session_id text,
+  add column if not exists session_updated_at timestamptz,
+  add column if not exists sync_contacts_enabled boolean not null default true;
+
 update public.profiles
 set avatar_id = 'fox'
 where avatar_id is null
@@ -116,6 +121,55 @@ create table if not exists public.conversations (
   constraint conversations_distinct_users check (user1_id < user2_id),
   constraint conversations_unique_pair unique (user1_id, user2_id)
 );
+
+create table if not exists public.saved_contacts (
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  contact_id uuid not null references public.profiles (id) on delete cascade,
+  contact_public_id text not null,
+  created_at timestamptz not null default now(),
+  primary key (owner_id, contact_id),
+  check (owner_id <> contact_id)
+);
+
+alter table public.saved_contacts enable row level security;
+revoke all on public.saved_contacts from public, anon, authenticated;
+grant select, insert, update, delete on public.saved_contacts to authenticated;
+
+drop policy if exists "Owners view saved contacts" on public.saved_contacts;
+create policy "Owners view saved contacts" on public.saved_contacts
+  for select to authenticated using (owner_id = (select auth.uid()));
+drop policy if exists "Owners insert saved contacts" on public.saved_contacts;
+create policy "Owners insert saved contacts" on public.saved_contacts
+  for insert to authenticated with check (
+    owner_id = (select auth.uid())
+    and exists (select 1 from public.profiles p where p.id = (select auth.uid()) and p.sync_contacts_enabled)
+  );
+drop policy if exists "Owners update saved contacts" on public.saved_contacts;
+create policy "Owners update saved contacts" on public.saved_contacts
+  for update to authenticated using (owner_id = (select auth.uid()))
+  with check (
+    owner_id = (select auth.uid())
+    and exists (select 1 from public.profiles p where p.id = (select auth.uid()) and p.sync_contacts_enabled)
+  );
+drop policy if exists "Owners delete saved contacts" on public.saved_contacts;
+create policy "Owners delete saved contacts" on public.saved_contacts
+  for delete to authenticated using (owner_id = (select auth.uid()));
+
+create or replace function public.set_saved_contact_public_id()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+begin
+  select p.public_id into new.contact_public_id from public.profiles p where p.id = new.contact_id;
+  if new.contact_public_id is null then
+    raise exception 'Contato não encontrado.';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.set_saved_contact_public_id() from public, anon, authenticated;
+drop trigger if exists set_saved_contact_public_id on public.saved_contacts;
+create trigger set_saved_contact_public_id before insert or update of contact_id, contact_public_id
+  on public.saved_contacts for each row execute function public.set_saved_contact_public_id();
 
 create table if not exists public.blocked_users (
   blocker_id uuid not null references auth.users (id) on delete cascade,
@@ -323,15 +377,18 @@ begin
   if tg_op = 'UPDATE' and exists (select 1 from public.profiles where id = new.id) then
     return new;
   end if;
-  if char_length(profile_name) not between 1 and 60 then
-    raise exception 'Nome deve ter entre 1 e 60 caracteres.';
-  end if;
   if new.email is null or btrim(new.email) = '' then
     raise exception 'Novos cadastros exigem um e-mail.';
   end if;
 
   if new.email_confirmed_at is null then
     return new;
+  end if;
+  if profile_name = '' then
+    profile_name := 'Usuário';
+  end if;
+  if char_length(profile_name) not between 1 and 60 then
+    raise exception 'Nome deve ter entre 1 e 60 caracteres.';
   end if;
   insert into public.profiles (id, name)
   values (new.id, profile_name);
@@ -358,7 +415,7 @@ revoke all on public.message_events from public, anon, authenticated;
 
 grant usage on schema public to authenticated;
 grant select on public.profiles to authenticated;
-grant update (name, public_key, avatar_id) on public.profiles to authenticated;
+grant update (name, public_key, avatar_id, active_session_id, session_updated_at, sync_contacts_enabled) on public.profiles to authenticated;
 grant select, insert on public.conversations to authenticated;
 grant select on public.messages to authenticated;
 grant insert (id, conversation_id, sender_id, body, iv, sender_saved, msg_type, audio_path, audio_duration_sec) on public.messages to authenticated;
@@ -640,6 +697,13 @@ begin
       where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'message_events'
     ) then
     execute 'alter publication supabase_realtime add table public.message_events';
+  end if;
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+    and not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'profiles'
+    ) then
+    execute 'alter publication supabase_realtime add table public.profiles';
   end if;
 end;
 $$;
