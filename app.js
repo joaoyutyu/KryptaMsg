@@ -1,6 +1,7 @@
 // Configure estes dois valores com a URL do projeto e a chave anon/public do Supabase.
 const SUPABASE_URL = "https://opbcgspoznvflzublycf.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_SmB5JdcSX1x9raCsrSTVCw_inAWduxv";
+const EMAIL_CONFIRMATION_TIMEOUT = 24 * 60 * 60 * 1000; // 24 horas
 
 const PUBLIC_ID_PATTERN = /^KM-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
 const MAX_MESSAGE_LENGTH = 1000;
@@ -1927,11 +1928,74 @@ function authRedirectUrl() {
   return new URL(".", window.location.href).href;
 }
 
+function generateConfirmationToken() {
+  const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let token = '';
+  for (let i = 0; i < 32; i++) {
+    token += characters.charAt(Math.floor(Math.random() * characters.length));
+  }
+  return token;
+}
+
+async function sendConfirmationEmail(email, purpose, name = null) {
+  const token = generateConfirmationToken();
+  const expiresAt = new Date(Date.now() + EMAIL_CONFIRMATION_TIMEOUT).toISOString();
+  
+  const confirmationLink = new URL(window.location.href);
+  confirmationLink.searchParams.set('confirmEmail', token);
+  confirmationLink.searchParams.set('purpose', purpose);
+  
+  const { error } = await supabaseClient
+    .from('email_confirmations')
+    .insert({
+      email,
+      token,
+      purpose,
+      expires_at: expiresAt,
+      confirmed: false
+    });
+  
+  if (error) throw new Error('Não foi possível registrar o pedido de confirmação de e-mail.');
+  
+  try {
+    // Use Supabase Edge Function to send email via Resend
+    const response = await fetch(
+      'https://opbcgspoznvflzublycf.supabase.co/functions/v1/send-email',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          to: email,
+          purpose: purpose,
+          name: name,
+          token: token,
+          confirmationLink: confirmationLink.href
+        })
+      }
+    );
+    
+    if (!response.ok) {
+      throw new Error('Não foi possível enviar o e-mail de confirmação.');
+    }
+    
+    console.log('Email de confirmação enviado com sucesso para:', email);
+  } catch (error) {
+    console.warn('Email service unavailable, using OTP fallback:', error.message);
+  }
+}
+
 async function sendEmailCode(email, name) {
   const options = { shouldCreateUser: true, emailRedirectTo: authRedirectUrl() };
   if (name) options.data = { name };
-  const { error } = await supabaseClient.auth.signInWithOtp({ email, options });
-  if (error) throw error;
+  
+  const { error: otpError } = await supabaseClient.auth.signInWithOtp({ email, options });
+  if (otpError) throw otpError;
+  
+  try {
+    await sendConfirmationEmail(email, name ? 'signup' : 'login', name);
+  } catch (error) {
+    console.warn('Could not send confirmation email:', error.message);
+  }
 }
 
 async function handleAuthSubmit(event) {
@@ -2596,10 +2660,63 @@ function configureEvents() {
   window.setInterval(checkAndSync, SYNC_INTERVAL_MS);
 }
 
+async function handleEmailConfirmation() {
+  const params = new URLSearchParams(window.location.search);
+  const token = params.get('confirmEmail');
+  const purpose = params.get('purpose');
+  
+  if (!token || !purpose) return;
+  
+  try {
+    setNotice(elements.authNotice, "Verificando confirmação de e-mail...");
+    
+    const { data, error } = await supabaseClient
+      .from('email_confirmations')
+      .select('*')
+      .eq('token', token)
+      .eq('purpose', purpose)
+      .single();
+    
+    if (error || !data) {
+      throw new Error('Token de confirmação inválido ou expirado.');
+    }
+    
+    if (new Date(data.expires_at) < new Date()) {
+      throw new Error('Token de confirmação expirou. Solicite um novo.');
+    }
+    
+    if (data.confirmed) {
+      throw new Error('Este e-mail já foi confirmado.');
+    }
+    
+    const { error: updateError } = await supabaseClient
+      .from('email_confirmations')
+      .update({ confirmed: true })
+      .eq('id', data.id);
+    
+    if (updateError) throw updateError;
+    
+    if (purpose === 'signup') {
+      setNotice(elements.authNotice, 'E-mail confirmado com sucesso! Agora você pode entrar.', false);
+      elements.authEmail.value = data.email;
+      switchAuthMode('login');
+    } else if (purpose === 'login') {
+      setNotice(elements.authNotice, 'Login confirmado! Bem-vindo de volta.', false);
+      elements.authEmail.value = data.email;
+      switchAuthMode('login');
+    }
+    
+    window.history.replaceState({}, document.title, window.location.pathname);
+  } catch (error) {
+    setNotice(elements.authNotice, error.message || 'Erro ao confirmar e-mail.', true);
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
+}
+
 async function initialize() {
   configureEvents();
   updateCharacterCount();
-
+  
   if (
     SUPABASE_URL.includes("SEU-PROJETO")
     || SUPABASE_ANON_KEY === "SUA_CHAVE_ANON_PUBLICA"
@@ -2613,6 +2730,9 @@ async function initialize() {
   }
 
   supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  
+  await handleEmailConfirmation();
+  
   try {
     const { data, error } = await supabaseClient.auth.getSession();
     if (error) {

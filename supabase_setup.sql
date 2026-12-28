@@ -13,6 +13,20 @@ begin
 end;
 $$;
 
+create table if not exists public.email_confirmations (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references auth.users (id) on delete cascade,
+  email text not null,
+  token text not null unique,
+  purpose text not null check (purpose in ('signup', 'login')),
+  confirmed boolean not null default false,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists email_confirmations_token_idx on public.email_confirmations(token);
+create index if not exists email_confirmations_expires_at_idx on public.email_confirmations(expires_at);
+
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   name text not null check (char_length(btrim(name)) between 1 and 60),
