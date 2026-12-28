@@ -27,6 +27,16 @@ create table if not exists public.email_confirmations (
 create index if not exists email_confirmations_token_idx on public.email_confirmations(token);
 create index if not exists email_confirmations_expires_at_idx on public.email_confirmations(expires_at);
 
+alter table public.email_confirmations enable row level security;
+
+drop policy if exists "Public can verify confirmation tokens" on public.email_confirmations;
+drop policy if exists "Users can insert their own email confirmations" on public.email_confirmations;
+drop policy if exists "Users can read their own email confirmations" on public.email_confirmations;
+drop policy if exists "Users can update their own email confirmations" on public.email_confirmations;
+
+revoke all on table public.email_confirmations from public, anon, authenticated;
+grant all on table public.email_confirmations to service_role;
+
 create table if not exists public.profiles (
   id uuid primary key references auth.users (id) on delete cascade,
   name text not null check (char_length(btrim(name)) between 1 and 60),
