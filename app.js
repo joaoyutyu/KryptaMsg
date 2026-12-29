@@ -1922,13 +1922,30 @@ async function startConversation(publicId) {
   elements.contactPublicId.value = "";
 }
 
-function authRedirectUrl() {
+function authRedirectUrl(action) {
   if (!["http:", "https:"].includes(window.location.protocol)) return undefined;
-  return new URL(".", window.location.href).href;
+  const redirectUrl = new URL(".", window.location.href);
+  redirectUrl.searchParams.set("auth_action", action);
+  return redirectUrl.href;
+}
+
+function authCallbackState() {
+  const query = new URLSearchParams(window.location.search);
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const error = query.get("error_description") || fragment.get("error_description")
+    || query.get("error") || fragment.get("error");
+  const isCallback = ["code", "access_token", "token_hash", "error", "error_description"]
+    .some((key) => query.has(key) || fragment.has(key));
+  const action = query.get("auth_action") || fragment.get("auth_action")
+    || (query.get("type") === "signup" || fragment.get("type") === "signup" ? "signup" : "");
+  return { error, isCallback, action };
 }
 
 async function sendEmailCode(email, name) {
-  const options = { shouldCreateUser: true, emailRedirectTo: authRedirectUrl() };
+  const options = {
+    shouldCreateUser: true,
+    emailRedirectTo: authRedirectUrl(name ? "signup" : "login"),
+  };
   if (name) options.data = { name };
   
   const { error: otpError } = await supabaseClient.auth.signInWithOtp({ email, options });
@@ -1974,11 +1991,14 @@ async function handleAuthSubmit(event) {
     });
     if (error) throw error;
     if (!data.session || !data.user) throw new Error("Não foi possível iniciar a sessão.");
+    const completedSignup = Boolean(pendingOtpName);
     currentUser = data.user;
     await claimActiveSession();
     elements.authCode.value = "";
     await enterAuthenticatedApp();
-    if (currentProfile && currentProfile.name === "Usuário" && !pendingOtpName) {
+    if (completedSignup) {
+      showToast("Cadastro realizado com sucesso!");
+    } else if (currentProfile && currentProfile.name === "Usuário") {
       showToast("Conta criada. Escolha seu nome no Perfil.");
     }
   } catch (error) {
@@ -2614,6 +2634,12 @@ async function initialize() {
   }
 
   supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const callback = authCallbackState();
+  if (callback.error) {
+    setNotice(elements.authNotice, `Não foi possível confirmar o e-mail: ${callback.error}`, true);
+    window.history.replaceState({}, document.title, window.location.pathname);
+    return;
+  }
   
   try {
     const { data, error } = await supabaseClient.auth.getSession();
@@ -2621,21 +2647,37 @@ async function initialize() {
       throw error;
     }
     if (!data.session) {
+      if (callback.isCallback) {
+        setNotice(elements.authNotice, "O link de confirmação expirou ou já foi utilizado. Solicite um novo e-mail.", true);
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
       return;
     }
 
     currentUser = data.session.user;
     activeSessionId = localStorage.getItem(sessionStorageKey(currentUser.id));
+    let claimedFromCallback = false;
     if (!activeSessionId) {
-      const result = await supabaseClient.auth.signOut({ scope: "local" });
-      currentUser = null;
-      if (result.error) throw result.error;
-      setNotice(elements.authNotice, "Entre novamente usando o código enviado por e-mail.");
-      return;
+      if (callback.isCallback) {
+        await claimActiveSession();
+        claimedFromCallback = true;
+      } else {
+        const result = await supabaseClient.auth.signOut({ scope: "local" });
+        currentUser = null;
+        if (result.error) throw result.error;
+        setNotice(elements.authNotice, "Entre novamente usando o código enviado por e-mail.");
+        return;
+      }
     }
-    startSessionChannel();
+    if (!claimedFromCallback) startSessionChannel();
     if (!await checkActiveSession()) return;
     await enterAuthenticatedApp();
+    if (callback.action === "signup") {
+      showToast("Cadastro realizado com sucesso!");
+    }
+    if (callback.isCallback) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
   } catch (error) {
     const notice = elements.appScreen.classList.contains("is-hidden") ? elements.authNotice : elements.sidebarNotice;
     setNotice(notice, error.message || "Não foi possível carregar seu perfil.", true);

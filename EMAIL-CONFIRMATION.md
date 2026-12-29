@@ -14,6 +14,12 @@ Para que o Supabase Auth envie os OTPs usando Resend, configure um SMTP personal
 
 Guarde credenciais somente nas configurações seguras do Supabase. Nunca coloque chaves API em `app.js`, arquivos `.env.example` ou documentação versionada.
 
+## GitHub Pages: links de confirmação
+
+O app usa a URL da pasta atual como `emailRedirectTo` e inclui `auth_action` para exibir a mensagem apropriada no retorno. No Supabase, em **Authentication > URL Configuration**, configure **Site URL** como `https://joaoyutyu.github.io/KryptaMsg/` e adicione em **Redirect URLs** `https://joaoyutyu.github.io/KryptaMsg/**`.
+
+Após alterar `app.js`, publique a versão atualizada no GitHub Pages. Ao retornar de um link válido, o app agora cria a sessão local inicial; links expirados ou já utilizados mostram uma mensagem para solicitar um novo e-mail.
+
 ## Banco de dados
 
 O arquivo `supabase_setup.sql` habilita RLS na tabela `email_confirmations`, remove as políticas públicas antigas, revoga acesso de `anon` e `authenticated` e concede acesso ao papel `service_role`.
