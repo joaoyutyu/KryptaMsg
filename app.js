@@ -27,8 +27,6 @@ const elements = {
   authForm: document.querySelector("#auth-form"),
   authName: document.querySelector("#auth-name"),
   authEmail: document.querySelector("#auth-email"),
-  authCode: document.querySelector("#auth-code"),
-  codeField: document.querySelector("#code-field"),
   nameField: document.querySelector("#name-field"),
   authSubmit: document.querySelector("#auth-submit"),
   authResend: document.querySelector("#auth-resend"),
@@ -87,9 +85,8 @@ const elements = {
 
 let supabaseClient = null;
 let authMode = "login";
-let authStage = "email";
-let pendingOtpEmail = "";
-let pendingOtpName = "";
+let pendingAuthEmail = "";
+let pendingAuthName = "";
 let currentUser = null;
 let currentProfile = null;
 let currentKeyPair = null;
@@ -717,20 +714,17 @@ function showAuthentication() {
 
 function setAuthMode(mode) {
   authMode = mode;
-  authStage = "email";
-  pendingOtpEmail = "";
-  pendingOtpName = "";
+  pendingAuthEmail = "";
+  pendingAuthName = "";
   const isSignup = mode === "signup";
   elements.authResend.classList.add("is-hidden");
   elements.authChangeEmail.classList.add("is-hidden");
-  elements.codeField.classList.add("is-hidden");
-  elements.authCode.required = false;
-  elements.authCode.value = "";
+  elements.authSubmit.classList.remove("is-hidden");
   elements.authEmail.readOnly = false;
   elements.authName.readOnly = false;
   elements.nameField.classList.toggle("is-hidden", !isSignup);
   elements.authName.required = isSignup;
-  elements.authSubmit.textContent = "Enviar código";
+  elements.authSubmit.textContent = "Enviar link de confirmação";
   elements.loginTab.classList.toggle("is-active", !isSignup);
   elements.signupTab.classList.toggle("is-active", isSignup);
   elements.loginTab.setAttribute("aria-selected", String(!isSignup));
@@ -1941,7 +1935,7 @@ function authCallbackState() {
   return { error, isCallback, action };
 }
 
-async function sendEmailCode(email, name) {
+async function sendConfirmationLink(email, name) {
   const options = {
     shouldCreateUser: true,
     emailRedirectTo: authRedirectUrl(name ? "signup" : "login"),
@@ -1966,41 +1960,22 @@ async function handleAuthSubmit(event) {
       throw new Error("Informe um e-mail válido.");
     }
 
-    if (authStage === "email") {
-      const name = authMode === "signup" ? elements.authName.value.trim() : "";
-      if (authMode === "signup" && !name) throw new Error("Informe seu nome.");
-      await sendEmailCode(email, name);
-      pendingOtpEmail = email;
-      pendingOtpName = name;
-      authStage = "code";
-      elements.authEmail.readOnly = true;
-      elements.authName.readOnly = true;
-      elements.codeField.classList.remove("is-hidden");
-      elements.authCode.required = true;
-      elements.authResend.classList.remove("is-hidden");
-      elements.authChangeEmail.classList.remove("is-hidden");
-      elements.authSubmit.textContent = "Verificar código";
-      setNotice(elements.authNotice, "Confira seu e-mail e digite o código recebido.");
-      return;
-    }
-
-    const token = elements.authCode.value.replace(/\D/g, "").trim();
-    if (token.length !== 6) throw new Error("Informe os 6 dígitos recebidos por e-mail.");
-    const { data, error } = await supabaseClient.auth.verifyOtp({
-      email: pendingOtpEmail, token, type: "email",
-    });
-    if (error) throw error;
-    if (!data.session || !data.user) throw new Error("Não foi possível iniciar a sessão.");
-    const completedSignup = Boolean(pendingOtpName);
-    currentUser = data.user;
-    await claimActiveSession();
-    elements.authCode.value = "";
-    await enterAuthenticatedApp();
-    if (completedSignup) {
-      showToast("Cadastro realizado com sucesso!");
-    } else if (currentProfile && currentProfile.name === "Usuário") {
-      showToast("Conta criada. Escolha seu nome no Perfil.");
-    }
+    const name = authMode === "signup" ? elements.authName.value.trim() : "";
+    if (authMode === "signup" && !name) throw new Error("Informe seu nome.");
+    await sendConfirmationLink(email, name);
+    pendingAuthEmail = email;
+    pendingAuthName = name;
+    elements.authEmail.readOnly = true;
+    elements.authName.readOnly = true;
+    elements.authSubmit.classList.add("is-hidden");
+    elements.authResend.classList.remove("is-hidden");
+    elements.authChangeEmail.classList.remove("is-hidden");
+    setNotice(
+      elements.authNotice,
+      authMode === "signup"
+        ? "Confira seu e-mail e clique no link para confirmar seu cadastro."
+        : "Confira seu e-mail e clique no link para entrar."
+    );
   } catch (error) {
     const notice = elements.appScreen.classList.contains("is-hidden") ? elements.authNotice : elements.sidebarNotice;
     setNotice(notice, error.message || "Não foi possível acessar sua conta.", true);
@@ -2009,12 +1984,17 @@ async function handleAuthSubmit(event) {
   }
 }
 
-async function resendEmailCode() {
-  if (!pendingOtpEmail) return;
+async function resendConfirmationLink() {
+  if (!pendingAuthEmail) return;
   setAuthBusy(true);
   try {
-    await sendEmailCode(pendingOtpEmail, pendingOtpName);
-    setNotice(elements.authNotice, "Código reenviado. Use o código mais recente.");
+    await sendConfirmationLink(pendingAuthEmail, pendingAuthName);
+    setNotice(
+      elements.authNotice,
+      authMode === "signup"
+        ? "Link reenviado. Confira seu e-mail e confirme o cadastro."
+        : "Link reenviado. Confira seu e-mail para entrar."
+    );
   } catch (error) {
     setNotice(elements.authNotice, error.message || "Não foi possível reenviar o código.", true);
   } finally {
@@ -2520,10 +2500,7 @@ function configureEvents() {
   elements.loginTab.addEventListener("click", () => setAuthMode("login"));
   elements.signupTab.addEventListener("click", () => setAuthMode("signup"));
   elements.authForm.addEventListener("submit", (event) => void handleAuthSubmit(event));
-  elements.authCode.addEventListener("input", () => {
-    elements.authCode.value = elements.authCode.value.replace(/\D/g, "").slice(0, 6);
-  });
-  elements.authResend.addEventListener("click", () => void resendEmailCode());
+  elements.authResend.addEventListener("click", () => void resendConfirmationLink());
   elements.authChangeEmail.addEventListener("click", () => setAuthMode(authMode));
   elements.audioRecord.addEventListener("click", () => void toggleAudioRecording());
   elements.searchForm.addEventListener("submit", (event) => void handleSearch(event));
